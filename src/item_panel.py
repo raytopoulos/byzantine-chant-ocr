@@ -1,0 +1,148 @@
+"""
+The "Selected item" panel on the left in step 3. It shows what a clicked box
+or removed region is, what the model thinks it is, and lets it be corrected.
+"""
+
+from PySide6.QtWidgets import QComboBox, QGroupBox, QLabel, QPushButton, QVBoxLayout
+
+from detection_viewer import (
+    CHOICE_IGNORE,
+    CHOICE_LYRIC,
+    COLOR_HIGH,
+    COLOR_IGNORED,
+    COLOR_KEPT,
+    HIGH_CONFIDENCE,
+    DetectionViewer,
+    Selection,
+)
+
+
+class ItemPanel(QGroupBox):
+    def __init__(self, viewer: DetectionViewer):
+        super().__init__("Selected item")
+        self.viewer = viewer
+        self.classes: list[str] = []
+
+        self.lblHint = QLabel("Click a box or a red region on the preview.")
+        self.lblHint.setWordWrap(True)
+
+        self.lblWhat = QLabel()
+        self.lblWhat.setWordWrap(True)
+
+        self.lblModel = QLabel()
+        self.lblModel.setWordWrap(True)
+        self.lblModel.setToolTip("What the model recognized this shape as")
+
+        self.lblChoice = QLabel("Classified as:")
+        self.cmbChoice = QComboBox()
+        self.cmbChoice.setMaxVisibleItems(20)
+        self.cmbChoice.setToolTip(
+            "Lyric text: remove it, like the rest of the text.\n"
+            "Ignore: not a neume, leave it out of the notes.\n"
+            "A neume: use this label (counts as 100% confident)."
+        )
+        # activated fires only for the user's choice, not for setCurrentIndex
+        self.cmbChoice.activated.connect(self._on_choice)
+
+        self.btnSure = QPushButton("I'm sure")
+        self.btnSure.setToolTip(
+            "Accept what the model recognized, at 100% confidence, so it is\n"
+            "kept even if it is below the minimum confidence or was removed."
+        )
+        self.btnSure.clicked.connect(self.viewer.confirm_selection)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.lblHint)
+        layout.addWidget(self.lblWhat)
+        layout.addWidget(self.lblModel)
+        layout.addWidget(self.lblChoice)
+        layout.addWidget(self.cmbChoice)
+        layout.addWidget(self.btnSure)
+
+        self.set_classes([])
+        self.show_selection(None)
+
+    def set_classes(self, classes):
+        self.classes = sorted(classes)
+        self.cmbChoice.blockSignals(True)
+        self.cmbChoice.clear()
+        self.cmbChoice.addItem("Lyric text (remove)", CHOICE_LYRIC)
+        self.cmbChoice.addItem("Ignore (not a neume)", CHOICE_IGNORE)
+        self.cmbChoice.insertSeparator(2)
+        for c in self.classes:
+            self.cmbChoice.addItem(c, c)
+        self.cmbChoice.blockSignals(False)
+
+    def _on_choice(self, index):
+        choice = self.cmbChoice.itemData(index)
+        if choice is not None:
+            self.viewer.apply_choice(choice)
+
+    def _confidence_color(self, confidence):
+        if confidence <= self.viewer.min_confidence:
+            return COLOR_IGNORED
+        if confidence >= HIGH_CONFIDENCE:
+            return COLOR_HIGH
+        return COLOR_KEPT
+
+    def show_selection(self, sel: Selection | None):
+        has = sel is not None
+        self.lblHint.setVisible(not has)
+        for w in (self.lblWhat, self.lblModel, self.lblChoice, self.cmbChoice):
+            w.setVisible(has)
+        self.btnSure.setVisible(has)
+        if not has:
+            return
+
+        if sel.is_region:
+            x, y, w, h = sel.rect
+            self.lblWhat.setText(
+                f"<b>Removed region</b> at {x}, {y} ({w}×{h})<br>"
+                f"Removed as: {', '.join(sel.reasons)}"
+            )
+            prediction = sel.prediction
+            current = CHOICE_LYRIC
+        else:
+            m = sel.match
+            if m.user_ignored:
+                state = "ignored by you"
+            elif m.label is None:
+                state = "not classified"
+            elif m.user_set:
+                state = "set by you (100%)"
+            elif self.viewer.is_ignored(m):
+                state = (
+                    f"ignored: {m.confidence:.0%} is not above "
+                    f"{self.viewer.min_confidence:.0%}"
+                )
+            else:
+                state = f"kept ({m.confidence:.0%})"
+            self.lblWhat.setText(f"<b>Detection #{m.id}</b>, line {m.line}<br>{state}")
+            prediction = (
+                (m.predicted_label, m.predicted_confidence)
+                if m.predicted_label is not None
+                else None
+            )
+            current = CHOICE_IGNORE if m.user_ignored or m.label is None else m.label
+
+        if prediction is None:
+            self.lblModel.setText("Model: no prediction (not a detectable shape)")
+            self.lblModel.setStyleSheet("")
+        else:
+            label, confidence = prediction
+            color = self._confidence_color(confidence)
+            self.lblModel.setText(f"Model: {label} {confidence:.0%}")
+            self.lblModel.setStyleSheet(
+                f"background: {color.name()}; color: white; "
+                "padding: 3px 6px; border-radius: 3px; font-weight: bold"
+            )
+
+        index = self.cmbChoice.findData(current)
+        if index < 0 and current not in (CHOICE_LYRIC, CHOICE_IGNORE):
+            self.cmbChoice.addItem(current, current)
+            index = self.cmbChoice.count() - 1
+        self.cmbChoice.blockSignals(True)
+        self.cmbChoice.setCurrentIndex(index)
+        self.cmbChoice.blockSignals(False)
+
+        self.btnSure.setEnabled(self.viewer.needs_confirmation(sel))

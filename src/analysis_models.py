@@ -8,6 +8,12 @@ class ContourMatch:
         self.confidence: float = 0
         self.line: int = -1
         self.grouped: bool = False
+        # What the model predicted, kept when the label is corrected by hand
+        self.predicted_label: str | None = None
+        self.predicted_confidence: float = 0
+        # Set by hand in the editor: label confirmed or changed, or ignored
+        self.user_set: bool = False
+        self.user_ignored: bool = False
 
     def to_dict(self):
         return {
@@ -24,12 +30,28 @@ class ContourMatch:
 class PageAnalysis:
     def __init__(self):
         self.id = 0
+        # Which input page (zero-based PDF page, or 0 for an image) this is,
+        # the shape of that page as OCR'd, and a 3x3 matrix from its
+        # coordinates to this page's (preprocessed) coordinates.
+        # Not serialized.
+        self.source_index = 0
+        self.source_shape = None
+        self.transform = None
+        self.deskew_angle = None
+        # Whether the matches have been classified yet. Not serialized.
+        self.recognized = False
         self.original_page_num = None
         self.page_area = None
         self.interpreted_groups = []
         self.segmentation = None
         self.matches = []
+        # Binary page after preprocessing (downsize, deskew, despeckle, close),
+        # in the same coordinate space as the matches. Not serialized.
+        self.preprocessed_image = None
         self.image_with_text_removed = None
+        # ((x, y, w, h), reason) for every region masked out by text removal.
+        # Not serialized.
+        self.removed_regions = []
 
     def to_dict(self):
         result = {

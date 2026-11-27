@@ -2,11 +2,32 @@ import cv2
 
 import util
 
+REASON_FAR_FROM_BASELINES = "far from baselines"
+REASON_HEADING = "heading above first baseline"
+REASON_LYRIC_TEXT = "lyric text"
+REASON_MELISMA = "melisma underscore"
+
 
 def find_text_contours(image, segmentation, min_contour_height=5):
+    return [
+        c
+        for c, _ in find_text_contours_with_reasons(
+            image, segmentation, min_contour_height
+        )
+    ]
+
+
+def find_text_contours_with_reasons(image, segmentation, min_contour_height=5):
+    """
+    Same as find_text_contours, but returns (contour, reason) pairs that say
+    which rule caused each contour to be removed.
+    """
     contours = util.find_contours(image)
 
-    text_contours = find_outlying_contours(contours, segmentation)
+    text_contours = [
+        (c, REASON_FAR_FROM_BASELINES)
+        for c in find_outlying_contours(contours, segmentation)
+    ]
 
     baseline_rects = list()
 
@@ -49,7 +70,7 @@ def find_text_contours(image, segmentation, min_contour_height=5):
         # If the textline is before the first baseline, then this is a heading
         # and should be removed. That is, it's a title or mode key signature, etc.
         if textline < segmentation.baselines[0]:
-            text_contours.append(c)
+            text_contours.append((c, REASON_HEADING))
             continue
 
         # Check for neumes that are more than twice as wide as they are tall.
@@ -134,7 +155,7 @@ def find_text_contours(image, segmentation, min_contour_height=5):
 
         # If we got this far, the contour is probably text and should be removed.
         # Mask the contour by drawing a filled rectangle over it
-        text_contours.append(c)
+        text_contours.append((c, REASON_LYRIC_TEXT))
 
     # Find melismas
     for c in contours:
@@ -147,7 +168,7 @@ def find_text_contours(image, segmentation, min_contour_height=5):
                 and line <= y
                 and y <= line + segmentation.avg_text_height
             ):
-                text_contours.append(c)
+                text_contours.append((c, REASON_MELISMA))
 
     return text_contours
 
@@ -210,13 +231,20 @@ def find_outlying_contours(contours, segmentation):
     return far_away_contours
 
 
-def remove_text(image, segmentation):
-    contours = find_text_contours(image, segmentation)
+def remove_text(image, segmentation, removed=None):
+    """
+    Masks out text contours. If `removed` is a list, a ((x, y, w, h), reason)
+    tuple is appended to it for every masked rectangle.
+    """
+    contours = find_text_contours_with_reasons(image, segmentation)
 
     copy = image.copy()
 
-    for c in contours:
+    for c, reason in contours:
         x, y, w, h = cv2.boundingRect(c)
         cv2.rectangle(copy, (x, y), (x + w, y + h), (0, 0, 0), cv2.FILLED)
+
+        if removed is not None:
+            removed.append(((x, y, w, h), reason))
 
     return copy

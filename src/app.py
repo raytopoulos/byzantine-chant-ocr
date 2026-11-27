@@ -5,12 +5,14 @@ import traceback
 from pathlib import Path
 
 import cv2
+import numpy as np
 import pymupdf
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -22,43 +24,144 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from analysis_models import Analysis
+from detection_viewer import (
+    VIEW_INPUT,
+    VIEW_PREPROCESSED,
+    VIEW_RESULTS,
+    DetectionViewer,
+)
+from interpretation_options import InterpretationOptions
+from item_panel import ItemPanel
 from model import load_onnx_model
 from model_downloader import download_latest_model
 from model_metadata import load_metadata
+
+# interpret_page_analysis comes through ocr: importing the interpretation
+# module first would hit its circular import with ocr
 from ocr import (
     PreprocessOptions,
+    classify,
+    interpret_page_analysis,
+    load_pdf_sources,
+    preprocess_source,
     process_image,
     process_pdf,
+    recognize_page,
     save_analysis,
     write_analysis_to_stream,
 )
 from version import __version__
 
+STEP_INPUT, STEP_PREPROCESSED, STEP_RESULTS = 1, 2, 3
 
-class OCRThread(QThread):
+STEP_TITLES = {
+    STEP_INPUT: "Load",
+    STEP_PREPROCESSED: "Preprocess",
+    STEP_RESULTS: "Recognize",
+}
+
+STEP_HINTS = {
+    STEP_INPUT: "Select a file and pages. Set a crop or paint masks if needed, "
+    "then press Next.",
+    STEP_PREPROCESSED: "Check the black-and-white page. Paint masks to fix it: "
+    "each stroke reprocesses the page. Then press Run OCR.",
+    STEP_RESULTS: "Click a box or red region to check or correct it, " "then Save.",
+}
+
+
+def read_greyscale_image(path):
+    """
+    Reads an image as greyscale. Unlike cv2.imread, this also works with
+    non-ASCII paths (e.g. Greek folder names) on Windows.
+    """
+    data = np.fromfile(path, dtype=np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
+
+
+class PreprocessThread(QThread):
+    """
+    Step 2: preprocesses input pages (everything before recognition).
+
+    `sources` caches the input pages at OCR resolution by page index, so
+    reprocessing after a brush stroke does not render the PDF again.
+    `deskew_angles` maps a page index to angles to reuse (see
+    ocr.preprocess_source). The result is `self.pages`: page index -> list
+    of PageAnalysis.
+    """
+
     error = Signal(str)
     finished = Signal()
 
     def __init__(
         self,
         infile_path,
-        output_path,
-        page_range,
-        model_path,
-        classes_path,
+        indices,
         preprocess_options,
         split_lr,
-        use_latest_model,
+        crop,
+        masks,
+        sources,
+        deskew_angles=None,
     ):
         super().__init__()
         self.infile_path = infile_path
-        self.output_path = output_path
-        self.page_range = page_range
-        self.model_path = model_path
-        self.classes_path = classes_path
+        self.indices = list(indices)
         self.preprocess_options = preprocess_options
         self.split_lr = split_lr
+        self.crop = crop
+        self.masks = masks
+        self.sources = dict(sources)
+        self.deskew_angles = deskew_angles or {}
+        self.pages = {}
+
+    def run(self):
+        try:
+            is_pdf = self.infile_path.endswith(".pdf")
+            missing = [i for i in self.indices if i not in self.sources]
+            if missing:
+                if is_pdf:
+                    for i, image in load_pdf_sources(self.infile_path, missing):
+                        self.sources[i] = image
+                else:
+                    self.sources[0] = read_greyscale_image(self.infile_path)
+
+            for i in self.indices:
+                if i not in self.sources:
+                    continue  # out of range
+                self.pages[i] = preprocess_source(
+                    self.sources[i],
+                    i,
+                    self.preprocess_options,
+                    split_lr=self.split_lr,
+                    crop=self.crop,
+                    mask=self.masks.get(i),
+                    original_page_num=i + 1 if is_pdf else None,
+                    deskew_angles=self.deskew_angles.get(i),
+                )
+
+            self.finished.emit()
+        except:
+            self.error.emit(traceback.format_exc())
+
+
+class RecognizeThread(QThread):
+    """Step 3: loads the model and recognizes the given preprocessed pages."""
+
+    error = Signal(str)
+    finished = Signal()
+
+    def __init__(
+        self, pages, model_path, classes_path, use_latest_model, interpretation_options
+    ):
+        super().__init__()
+        self.pages = pages
+        self.model_path = model_path
+        self.classes_path = classes_path
         self.use_latest_model = use_latest_model
+        self.interpretation_options = interpretation_options
+        self.model = None
+        self.metadata = None
 
     def run(self):
         try:
@@ -72,32 +175,15 @@ class OCRThread(QThread):
                 ):
                     download_latest_model(model_dir / "latest")
 
-            classes = load_metadata(self.classes_path)
-            model = load_onnx_model(self.model_path)
+            self.metadata = load_metadata(self.classes_path)
+            self.model = load_onnx_model(self.model_path)
 
-            if self.infile_path.endswith(".pdf"):
-                analysis = process_pdf(
-                    self.infile_path,
-                    self.page_range,
-                    model,
-                    classes,
-                    preprocess_options=self.preprocess_options,
-                    split_lr=self.split_lr,
+            for page in self.pages:
+                recognize_page(
+                    page, self.model, self.metadata, self.interpretation_options
                 )
-            else:
-                image = cv2.imread(self.infile_path, cv2.IMREAD_GRAYSCALE)
-                analysis = process_image(
-                    image,
-                    model,
-                    classes,
-                    preprocess_options=self.preprocess_options,
-                    split_lr=self.split_lr,
-                )
+                page.recognized = True
 
-            analysis.additional_metadata["app_name"] = "Byzantine Chant OCR"
-            analysis.additional_metadata["app_version"] = __version__
-
-            save_analysis(analysis, self.output_path)
             self.finished.emit()
         except:
             self.error.emit(traceback.format_exc())
@@ -164,6 +250,7 @@ class MyWidget(QWidget):
         self.txtPages = QLineEdit()
         self.txtPages.setText("N/A")
         self.txtPages.setEnabled(False)
+        self.txtPages.editingFinished.connect(self.preview_first_page_in_range)
         self.layoutPages = QHBoxLayout()
         self.layoutPages.addWidget(self.lblPages)
         self.layoutPages.addWidget(self.txtPages)
@@ -195,6 +282,46 @@ class MyWidget(QWidget):
         self.layoutDespeckle.addWidget(self.lblDespeckle)
         self.layoutDespeckle.addWidget(self.cmbDespeckle)
 
+        self.chkCrop = QCheckBox("Crop", self)
+        self.chkCrop.setToolTip(
+            "Ignore everything outside a rectangle, e.g. scan edges or margins.\n"
+            "Drag the orange rectangle on the preview to set it.\n"
+            "The same crop applies to every page."
+        )
+        self.chkCrop.toggled.connect(lambda on: self.viewer.set_crop_enabled(on))
+
+        default_interpretation = InterpretationOptions()
+
+        self.layoutMinConfidence = QHBoxLayout()
+        self.lblMinConfidence = QLabel("Min confidence")
+        self.spnMinConfidence = self.make_confidence_spinbox(
+            default_interpretation.min_confidence_threshold
+        )
+        self.spnMinConfidence.setToolTip(
+            "Detections at or below this confidence are ignored\n"
+            "when the neumes are assembled into notes."
+        )
+        # Recolor the preview right away; the notes update on the next Go
+        self.spnMinConfidence.valueChanged.connect(
+            lambda value: self.viewer.set_min_confidence(value)
+        )
+        self.layoutMinConfidence.addWidget(self.lblMinConfidence)
+        self.layoutMinConfidence.addStretch()
+        self.layoutMinConfidence.addWidget(self.spnMinConfidence)
+
+        self.layoutMartyriaConfidence = QHBoxLayout()
+        self.lblMartyriaConfidence = QLabel("Martyria confidence")
+        self.spnMartyriaConfidence = self.make_confidence_spinbox(
+            default_interpretation.martyria_confidence_threshold
+        )
+        self.spnMartyriaConfidence.setToolTip(
+            "A martyria (or a fthora that could be a martyria) must be\n"
+            "above this confidence to be treated as a martyria."
+        )
+        self.layoutMartyriaConfidence.addWidget(self.lblMartyriaConfidence)
+        self.layoutMartyriaConfidence.addStretch()
+        self.layoutMartyriaConfidence.addWidget(self.spnMartyriaConfidence)
+
         self.layoutClose = QHBoxLayout()
         self.chkClose = QCheckBox("Close Holes", self)
         self.lblClose = QLabel("k-size")
@@ -207,24 +334,102 @@ class MyWidget(QWidget):
         self.layoutClose.addWidget(self.lblClose)
         self.layoutClose.addWidget(self.spnClose)
 
-        self.btnGo = QPushButton("Go!", self)
-        self.btnGo.setEnabled(False)
-        # self.btnGo.setGeometry(150, 100, 100, 30)
-        self.btnGo.clicked.connect(self.go)
+        self.pdf_doc = None
+        self.viewer = DetectionViewer()
+        self.viewer.setMinimumWidth(500)
+        self.viewer.min_confidence = self.spnMinConfidence.value()
+        self.viewer.on_masks_changed = self.on_masks_changed
+        self.viewer.on_edited = lambda: self.viewer.lblStatus.setText(
+            "Edited. Press Save… to write the corrected notes."
+        )
 
-        self.layout = QVBoxLayout(self)
-        # self.layout.addWidget(self.text)
-        self.layout.addLayout(self.layoutSelectInput)
-        self.layout.addLayout(self.layoutPages)
-        self.layout.addWidget(self.chkTwoPageSpread)
-        self.layout.addLayout(self.layoutDeskew)
-        self.layout.addLayout(self.layoutDespeckle)
-        self.layout.addLayout(self.layoutClose)
-        self.layout.addWidget(self.chkUseLatestModel)
-        self.layout.addWidget(self.btnUpdateModel)
-        self.layout.addWidget(self.widgetSelectModel)
-        self.layout.addWidget(self.widgetSelectMetadata)
-        self.layout.addWidget(self.btnGo)
+        self.itemPanel = ItemPanel(self.viewer)
+        self.viewer.on_selection_changed = self.itemPanel.show_selection
+
+        # Preprocessing changes rerun step 2 live while it is shown
+        for signal in (
+            self.chkDeskew.toggled,
+            self.spnDeskew.valueChanged,
+            self.chkDespeckle.toggled,
+            self.cmbDespeckle.currentIndexChanged,
+            self.chkClose.toggled,
+            self.spnClose.valueChanged,
+        ):
+            signal.connect(self.on_preprocess_option_changed)
+
+        # Steps: 1 input, 2 preprocessed, 3 results
+        self.step = STEP_INPUT
+        self.sources = {}  # page index -> greyscale page at OCR resolution
+        self.pages = []  # preprocessed (and later recognized) pages
+        self.pages_key = None  # what the pages were made from
+        self.pages_options = None  # preprocessing options they were made with
+        self.dirty_sources = set()  # pages whose masks changed in step 1
+        self.worker = None
+        self.pending_reprocess = set()
+        self.model = None
+        self.metadata = None
+
+        self.lblStep = QLabel()
+        self.lblStep.setStyleSheet("font-weight: bold; font-size: 11pt")
+        self.lblStepHint = QLabel()
+        self.lblStepHint.setWordWrap(True)
+
+        self.btnBack = QPushButton("‹ Back", self)
+        self.btnBack.clicked.connect(self.back)
+        self.btnNext = QPushButton("Next ›", self)
+        self.btnNext.setEnabled(False)
+        self.btnNext.clicked.connect(self.next)
+        self.layoutSteps = QHBoxLayout()
+        self.layoutSteps.addWidget(self.btnBack)
+        self.layoutSteps.addWidget(self.btnNext)
+
+        self.btnSave = QPushButton("Save…", self)
+        self.btnSave.setToolTip(
+            "Save the results as a .byzocr file, with your corrections.\n"
+            "The notes are rebuilt with the current confidence settings,\n"
+            "so the file matches the preview."
+        )
+        self.btnSave.clicked.connect(self.save)
+
+        # Controls on the left, page preview on the right
+        self.controls = QWidget()
+        self.controls.setFixedWidth(340)
+        self.controlsLayout = QVBoxLayout(self.controls)
+        self.controlsLayout.setContentsMargins(0, 0, 0, 0)
+        self.controlsLayout.addWidget(self.lblStep)
+        self.controlsLayout.addWidget(self.lblStepHint)
+        self.controlsLayout.addLayout(self.layoutSelectInput)
+        self.controlsLayout.addLayout(self.layoutPages)
+        self.controlsLayout.addWidget(self.chkTwoPageSpread)
+        self.controlsLayout.addWidget(self.chkCrop)
+        self.controlsLayout.addLayout(self.layoutDeskew)
+        self.controlsLayout.addLayout(self.layoutDespeckle)
+        self.controlsLayout.addLayout(self.layoutClose)
+        self.controlsLayout.addLayout(self.layoutMinConfidence)
+        self.controlsLayout.addLayout(self.layoutMartyriaConfidence)
+        self.controlsLayout.addWidget(self.chkUseLatestModel)
+        self.controlsLayout.addWidget(self.btnUpdateModel)
+        self.controlsLayout.addWidget(self.widgetSelectModel)
+        self.controlsLayout.addWidget(self.widgetSelectMetadata)
+        self.controlsLayout.addWidget(self.itemPanel)
+        self.controlsLayout.addStretch()
+        self.controlsLayout.addLayout(self.layoutSteps)
+        self.controlsLayout.addWidget(self.btnSave)
+
+        self.layout = QHBoxLayout(self)
+        self.layout.addWidget(self.controls)
+        self.layout.addWidget(self.viewer, stretch=1)
+
+        self.update_step_ui()
+
+    def make_confidence_spinbox(self, value):
+        spinbox = QDoubleSpinBox(self)
+        spinbox.setRange(0.0, 1.0)
+        spinbox.setSingleStep(0.05)
+        spinbox.setDecimals(2)
+        spinbox.setMinimumWidth(70)
+        spinbox.setValue(value)
+        return spinbox
 
     def choose_input_file(self):
         filepath, _ = QFileDialog.getOpenFileName(
@@ -241,16 +446,60 @@ class MyWidget(QWidget):
         if len(filepath) > 0:
             self.lblSelectInput.setText(os.path.basename(filepath))
             self.infile_path = filepath
-            self.btnGo.setEnabled(True)
+
+            # Results of the previous input no longer apply
+            self.sources = {}
+            self.pages = []
+            self.pages_key = None
+            self.dirty_sources = set()
+            self.step = STEP_INPUT
+
+            if self.pdf_doc is not None:
+                self.pdf_doc.close()
+                self.pdf_doc = None
 
             if filepath.endswith(".pdf"):
-                doc = pymupdf.open(filepath)
-                self.page_count = len(doc)
+                self.pdf_doc = pymupdf.open(filepath)
+                self.page_count = len(self.pdf_doc)
                 self.txtPages.setText(f"1-{self.page_count}")
                 self.txtPages.setEnabled(True)
             else:
                 self.txtPages.setEnabled(False)
                 self.txtPages.setText(f"N/A")
+
+            self.preview_input()
+            self.update_step_ui()
+
+    def preview_input(self):
+        """Shows the selected input, as loaded, in the preview panel."""
+        if self.pdf_doc is not None:
+            doc = self.pdf_doc
+
+            def load_pdf_page(index):
+                # A lower DPI than OCR uses (300) keeps page flipping fast
+                pix = doc.load_page(index).get_pixmap(
+                    dpi=150, colorspace=pymupdf.csGRAY, alpha=False
+                )
+                image = np.frombuffer(pix.samples, dtype=np.uint8)
+                return image.reshape((pix.height, pix.stride))[:, : pix.width]
+
+            titles = [f"Page {i + 1}" for i in range(len(doc))]
+            self.viewer.show_source(titles, load_pdf_page)
+            self.preview_first_page_in_range()
+        else:
+            path = self.infile_path
+            self.viewer.show_source(
+                [os.path.basename(path)], lambda _: read_greyscale_image(path)
+            )
+
+    def preview_first_page_in_range(self):
+        """Jumps the preview to the first page of the entered page range."""
+        try:
+            page_range = self.parse_page_range(self.txtPages.text())
+        except ValueError:
+            return
+        if page_range:
+            self.viewer.select_source_page(page_range[0])
 
     def choose_metadata(self):
         filepath, _ = QFileDialog.getOpenFileName(
@@ -268,21 +517,287 @@ class MyWidget(QWidget):
         if len(filepath) > 0:
             self.txtSelectModel.setText(filepath)
 
-    def go(self):
-        page_range = []
+    # ---- steps ---------------------------------------------------------
 
-        if self.infile_path.endswith(".pdf"):
-            try:
-                page_range = self.parse_page_range(self.txtPages.text())
-            except:
-                QMessageBox.critical(
-                    self,
-                    "Error",
-                    "Could not parse the page range.",
-                    buttons=QMessageBox.Ok,
-                    defaultButton=QMessageBox.Ok,
-                )
-                return
+    def update_step_ui(self):
+        step = self.step
+        busy = self.worker is not None and self.worker.isRunning()
+        has_input = bool(self.infile_path)
+
+        self.lblStep.setText(f"Step {step} of 3 · {STEP_TITLES[step]}")
+        self.lblStepHint.setText(STEP_HINTS[step])
+
+        self.btnBack.setEnabled(step > STEP_INPUT and not busy)
+        self.btnNext.setEnabled(has_input and step < STEP_RESULTS and not busy)
+        self.btnNext.setText("Run OCR ›" if step == STEP_PREPROCESSED else "Next ›")
+        self.btnSave.setVisible(step == STEP_RESULTS)
+        self.btnSave.setEnabled(step == STEP_RESULTS and not busy)
+        self.itemPanel.setVisible(step == STEP_RESULTS)
+
+        # What the pages are made from is chosen in step 1; preprocessing
+        # can still be tuned in step 2, where it reprocesses live.
+        in_input = step == STEP_INPUT and not busy
+        self.btnSelectInput.setEnabled(in_input)
+        self.txtPages.setEnabled(in_input and self.infile_path.endswith(".pdf"))
+        self.chkTwoPageSpread.setEnabled(in_input)
+        self.chkCrop.setEnabled(in_input)
+        tuning = step in (STEP_INPUT, STEP_PREPROCESSED)
+        for w in (
+            self.chkDeskew,
+            self.spnDeskew,
+            self.chkDespeckle,
+            self.cmbDespeckle,
+            self.chkClose,
+            self.spnClose,
+        ):
+            w.setEnabled(tuning)
+        for w in (
+            self.chkUseLatestModel,
+            self.btnUpdateModel,
+            self.btnSelectMetadata,
+            self.btnSelectModel,
+        ):
+            w.setEnabled(not busy)
+
+    def current_preprocess_options(self):
+        options = PreprocessOptions()
+        options.deskew = self.chkDeskew.isChecked()
+        options.despeckle = self.chkDespeckle.isChecked()
+        options.close = self.chkClose.isChecked()
+        options.despeckle_kernel_size = int(self.cmbDespeckle.currentText())
+        options.close_kernel_size = self.spnClose.value()
+        options.deskew_max_angle = self.spnDeskew.value()
+        return options
+
+    @staticmethod
+    def options_key(options):
+        return (
+            options.deskew,
+            options.deskew_max_angle,
+            options.despeckle,
+            options.despeckle_kernel_size,
+            options.close,
+            options.close_kernel_size,
+        )
+
+    def page_indices(self):
+        """Zero-based input pages to process, or None if the range is invalid."""
+        if not self.infile_path.endswith(".pdf"):
+            return [0]
+        try:
+            return self.parse_page_range(self.txtPages.text())
+        except ValueError:
+            return None
+
+    def input_key(self, indices):
+        crop = self.viewer.crop() if self.chkCrop.isChecked() else None
+        return (
+            self.infile_path,
+            tuple(indices),
+            self.chkTwoPageSpread.isChecked(),
+            crop,
+        )
+
+    def next(self):
+        if self.step == STEP_INPUT:
+            self.next_to_preprocessed()
+        elif self.step == STEP_PREPROCESSED:
+            self.next_to_results()
+
+    def back(self):
+        if self.worker is not None and self.worker.isRunning():
+            return
+        if self.step == STEP_RESULTS:
+            self.step = STEP_PREPROCESSED
+            self.viewer.show_pages(self.pages, VIEW_PREPROCESSED, self.pages_crop())
+        elif self.step == STEP_PREPROCESSED:
+            self.step = STEP_INPUT
+            self.viewer.set_view(VIEW_INPUT)
+        self.update_step_ui()
+
+    def pages_crop(self):
+        return self.pages_key[3] if self.pages_key else None
+
+    def next_to_preprocessed(self):
+        indices = self.page_indices()
+        if not indices:
+            QMessageBox.critical(
+                self,
+                "Error",
+                "Could not parse the page range.",
+                buttons=QMessageBox.Ok,
+                defaultButton=QMessageBox.Ok,
+            )
+            return
+
+        key = self.input_key(indices)
+        options = self.current_preprocess_options()
+
+        if key != self.pages_key or not self.pages:
+            # New input, page range, spread or crop: process everything
+            self.start_preprocess(indices, options, reuse_angles=False, key=key)
+        elif self.options_key(options) != self.pages_options or self.dirty_sources:
+            changed = self.options_key(options) != self.pages_options
+            self.start_preprocess(
+                indices if changed else sorted(self.dirty_sources),
+                options,
+                reuse_angles=True,
+                key=key,
+            )
+        else:
+            self.show_step(STEP_PREPROCESSED)
+
+    def deskew_angles(self, options):
+        """Angles from the current pages, if deskew settings are unchanged."""
+        if self.pages_options is None or not self.pages:
+            return {}
+        old = self.pages_options
+        if (old[0], old[1]) != (options.deskew, options.deskew_max_angle):
+            return {}
+        angles = {}
+        for p in self.pages:
+            angles.setdefault(p.source_index, []).append(p.deskew_angle)
+        return angles
+
+    def start_preprocess(self, indices, options, reuse_angles, key, live=False):
+        worker = PreprocessThread(
+            self.infile_path,
+            indices,
+            options,
+            key[2],
+            key[3],
+            self.viewer.page_masks(),
+            self.sources,
+            self.deskew_angles(options) if reuse_angles else None,
+        )
+        worker.error.connect(self.on_worker_error)
+        worker.finished.connect(
+            lambda: self.on_preprocess_finished(worker, key, options, live)
+        )
+        self.worker = worker
+        self.viewer.lblStatus.setText(
+            "Reprocessing…" if live else f"Preprocessing {len(indices)} page(s)…"
+        )
+        self.update_step_ui()
+        worker.start()
+
+    def on_preprocess_finished(self, worker, key, options, live):
+        self.sources = worker.sources
+        self.worker = None
+
+        if live or key == self.pages_key:
+            # Swap in the reprocessed pages, keeping the others (and their
+            # recognition results and edits)
+            for index, new_pages in worker.pages.items():
+                if any(p.source_index == index for p in self.pages):
+                    self.viewer.replace_pages(index, new_pages)
+                    self.pages = list(self.viewer.pages)
+                else:
+                    self.pages.extend(new_pages)
+                self.dirty_sources.discard(index)
+        else:
+            self.pages = [p for i in sorted(worker.pages) for p in worker.pages[i]]
+            self.dirty_sources = set()
+
+        self.pages_key = key
+        self.pages_options = self.options_key(options)
+
+        if self.pending_reprocess and self.step == STEP_PREPROCESSED:
+            pending = sorted(self.pending_reprocess)
+            self.pending_reprocess = set()
+            self.start_preprocess(
+                pending,
+                self.current_preprocess_options(),
+                reuse_angles=True,
+                key=key,
+                live=True,
+            )
+            return
+
+        if live:
+            self.update_step_ui()
+            self.viewer.render_page()
+        else:
+            self.show_step(STEP_PREPROCESSED)
+
+    def request_reprocess(self, indices):
+        """Reprocesses pages while step 2 is shown (after a stroke, say)."""
+        if self.step != STEP_PREPROCESSED or not self.pages:
+            return
+        if self.worker is not None and self.worker.isRunning():
+            self.pending_reprocess |= set(indices)
+            return
+        options = self.current_preprocess_options()
+        self.start_preprocess(
+            sorted(indices), options, reuse_angles=True, key=self.pages_key, live=True
+        )
+
+    def on_masks_changed(self, index, view_mode):
+        if view_mode == VIEW_PREPROCESSED:
+            self.request_reprocess([index])
+        else:
+            self.dirty_sources.add(index)
+
+    def on_preprocess_option_changed(self, *_):
+        if self.step == STEP_PREPROCESSED and self.pages:
+            self.request_reprocess({p.source_index for p in self.pages})
+
+    def next_to_results(self):
+        todo = [p for p in self.pages if not p.recognized]
+        if not todo and self.model is not None:
+            self.show_step(STEP_RESULTS)
+            return
+
+        worker = RecognizeThread(
+            todo,
+            self.txtSelectModel.text(),
+            self.txtSelectMetadata.text(),
+            self.chkUseLatestModel.isChecked(),
+            self.current_interpretation_options(),
+        )
+        worker.error.connect(self.on_worker_error)
+        worker.finished.connect(lambda: self.on_recognize_finished(worker))
+        self.worker = worker
+        self.viewer.lblStatus.setText(f"Recognizing {len(todo)} page(s)…")
+        self.update_step_ui()
+        worker.start()
+
+    def on_recognize_finished(self, worker):
+        self.worker = None
+        self.model = worker.model
+        self.metadata = worker.metadata
+        self.viewer.predict = lambda image: classify(
+            image, self.model, self.metadata.classes
+        )
+        self.itemPanel.set_classes(self.metadata.classes)
+        self.show_step(STEP_RESULTS)
+
+    def show_step(self, step):
+        self.step = step
+        for i, page in enumerate(self.pages):
+            page.id = i
+        if step == STEP_PREPROCESSED:
+            self.viewer.show_pages(self.pages, VIEW_PREPROCESSED, self.pages_crop())
+        elif step == STEP_RESULTS:
+            self.viewer.show_pages(self.pages, VIEW_RESULTS, self.pages_crop())
+        self.update_step_ui()
+
+    def on_worker_error(self, msg):
+        self.worker = None
+        self.pending_reprocess = set()
+        self.display_error(msg)
+        self.viewer.lblStatus.setText("Failed.")
+        self.update_step_ui()
+
+    def current_interpretation_options(self):
+        options = InterpretationOptions()
+        options.min_confidence_threshold = self.spnMinConfidence.value()
+        options.martyria_confidence_threshold = self.spnMartyriaConfidence.value()
+        return options
+
+    def save(self):
+        if self.step != STEP_RESULTS or not self.pages or self.metadata is None:
+            return
 
         default_file_name = Path(self.infile_path).with_suffix(".byzocr")
 
@@ -296,31 +811,28 @@ class MyWidget(QWidget):
         if len(output_path) == 0:
             return
 
-        self.enable_ui(False)
+        try:
+            analysis = Analysis()
+            analysis.model_metadata = self.metadata
+            analysis.additional_metadata["app_name"] = "Byzantine Chant OCR"
+            analysis.additional_metadata["app_version"] = __version__
+            analysis.pages = self.pages
 
-        preprocess_options = PreprocessOptions()
+            # The thresholds or labels may have changed since recognition;
+            # rebuild the notes so the file matches the preview.
+            options = self.current_interpretation_options()
+            for page in self.pages:
+                interpret_page_analysis(page, options)
 
-        preprocess_options.deskew = self.chkDeskew.isChecked()
-        preprocess_options.despeckle = self.chkDespeckle.isChecked()
-        preprocess_options.close = self.chkClose.isChecked()
-        preprocess_options.despeckle_kernel_size = int(self.cmbDespeckle.currentText())
-        preprocess_options.close_kernel_size = self.spnClose.value()
-        preprocess_options.deskew_max_angle = self.spnDeskew.value()
+            save_analysis(analysis, output_path)
+        except Exception:
+            self.display_error(traceback.format_exc())
+            return
 
-        # Start OCR in a separate thread
-        self.thread = OCRThread(
-            self.infile_path,
-            output_path,
-            page_range,
-            self.txtSelectModel.text(),
-            self.txtSelectMetadata.text(),
-            preprocess_options,
-            self.chkTwoPageSpread.isChecked(),
-            self.chkUseLatestModel.isChecked(),
+        notes = sum(len(p.interpreted_groups) for p in self.pages)
+        self.viewer.lblStatus.setText(
+            f"Saved {notes} groups to {os.path.basename(output_path)}"
         )
-        self.thread.error.connect(self.display_error)
-        self.thread.finished.connect(lambda: self.enable_ui(True))
-        self.thread.start()
 
     def display_error(self, msg):
         QMessageBox.critical(
@@ -332,21 +844,15 @@ class MyWidget(QWidget):
         )
 
     def enable_ui(self, enabled):
-        self.btnGo.setEnabled(enabled)
-        self.btnSelectInput.setEnabled(enabled)
-        self.btnSelectMetadata.setEnabled(enabled)
-        self.btnSelectModel.setEnabled(enabled)
-        if self.infile_path.endswith(".pdf"):
-            self.txtPages.setEnabled(enabled)
-        self.chkTwoPageSpread.setEnabled(enabled)
-        self.chkDeskew.setEnabled(enabled)
-        self.chkDespeckle.setEnabled(enabled)
-        self.chkClose.setEnabled(enabled)
-        self.spnDeskew.setEnabled(enabled)
-        self.cmbDespeckle.setEnabled(enabled)
-        self.spnClose.setEnabled(enabled)
+        # Used while the model is updated
+        self.btnNext.setEnabled(enabled and bool(self.infile_path))
+        self.btnBack.setEnabled(enabled and self.step > STEP_INPUT)
+        self.btnSave.setEnabled(enabled)
+        self.btnSelectInput.setEnabled(enabled and self.step == STEP_INPUT)
         self.chkUseLatestModel.setEnabled(enabled)
         self.btnUpdateModel.setEnabled(enabled)
+        if enabled:
+            self.update_step_ui()
 
     def parse_page_range(self, page_range):
         """
@@ -421,11 +927,9 @@ class MyWidget(QWidget):
         if not state:
             self.widgetSelectMetadata.show()
             self.widgetSelectModel.show()
-            self.adjustSize()
         else:
             self.widgetSelectMetadata.hide()
             self.widgetSelectModel.hide()
-            self.adjustSize()
 
 
 def launch_normal():
@@ -433,7 +937,7 @@ def launch_normal():
 
     widget = MyWidget()
     widget.setWindowTitle(f"Byzantine Chant OCR v{__version__}")
-    # widget.resize(800, 600)
+    widget.resize(1300, 900)
     widget.show()
 
     sys.exit(app.exec())
@@ -460,6 +964,8 @@ def launch_headless(args):
     preprocess_options.deskew = args.deskew
     preprocess_options.despeckle = args.despeckle
     preprocess_options.close = args.close
+    if args.keep_faint_strokes:
+        preprocess_options.binarization = "adaptive"
 
     if args.despeckle_ksize:
         preprocess_options.despeckle_kernel_size = args.despeckle_ksize
@@ -469,6 +975,21 @@ def launch_headless(args):
 
     if args.deskew_max_angle:
         preprocess_options.deskew_max_angle = args.deskew_max_angle
+
+    interpretation_options = InterpretationOptions()
+
+    if args.min_confidence is not None:
+        interpretation_options.min_confidence_threshold = args.min_confidence
+
+    if args.martyria_confidence is not None:
+        interpretation_options.martyria_confidence_threshold = args.martyria_confidence
+
+    crop = None
+    if args.crop:
+        crop = tuple(float(x) for x in args.crop.split(","))
+        if len(crop) != 4:
+            print("--crop needs four comma-separated fractions: left,top,right,bottom")
+            sys.exit(1)
 
     if args.input.endswith(".pdf"):
         if args.start_page == -1:
@@ -487,15 +1008,19 @@ def launch_headless(args):
             metadata,
             preprocess_options=preprocess_options,
             split_lr=args.split_lr,
+            interpretation_options=interpretation_options,
+            crop=crop,
         )
     else:
-        image = cv2.imread(args.input, cv2.IMREAD_GRAYSCALE)
+        image = read_greyscale_image(args.input)
         results = process_image(
             image,
             model,
             metadata,
             preprocess_options=preprocess_options,
             split_lr=args.split_lr,
+            interpretation_options=interpretation_options,
+            crop=crop,
         )
 
     if args.stdout:
@@ -629,6 +1154,35 @@ if __name__ == "__main__":
         "--close-ksize",
         help="The kernel size for morphological closing. E.g. 3 indicates a 3x3 kernel.",
         type=int,
+    )
+
+    parser.add_argument(
+        "--keep-faint-strokes",
+        help="Also threshold locally, so faint or thin strokes in photos (grey "
+        "paper, uneven light) are kept. Can hurt clean scans.",
+        action="store_true",
+    )
+
+    default_interpretation = InterpretationOptions()
+
+    parser.add_argument(
+        "--min-confidence",
+        help="Detections at or below this confidence are ignored when assembling "
+        f"notes. Default: {default_interpretation.min_confidence_threshold}",
+        type=float,
+    )
+
+    parser.add_argument(
+        "--martyria-confidence",
+        help="Minimum confidence for a martyria to be treated as one. "
+        f"Default: {default_interpretation.martyria_confidence_threshold}",
+        type=float,
+    )
+
+    parser.add_argument(
+        "--crop",
+        help="Ignore everything outside this region, given as fractions of the page: "
+        "left,top,right,bottom (e.g. 0.05,0.03,0.95,0.97)",
     )
 
     args = parser.parse_args()

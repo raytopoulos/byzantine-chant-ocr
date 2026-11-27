@@ -10,6 +10,24 @@ def to_binary(image):
     return cv2.threshold(image, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
 
 
+def to_binary_adaptive(image, block_size=51, c=15):
+    """
+    Thresholds each pixel against the mean of its neighbourhood instead of one
+    global value. Keeps faint or thin strokes that a global threshold drops,
+    e.g. in photos with grey paper or uneven lighting. `block_size` (odd) is the
+    neighbourhood in pixels; a pixel is ink if it is `c` darker than its mean.
+    """
+    block_size = max(3, block_size | 1)
+    return cv2.adaptiveThreshold(
+        image,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV,
+        block_size,
+        c,
+    )
+
+
 def find_contours(image):
     blurred = cv2.GaussianBlur(image, (5, 5), 0)
     edged = cv2.Canny(blurred, 30, 150)
@@ -142,14 +160,25 @@ def deskew(img, limit, delta):
 
     best_angle = gss_max(determine_score, lower_limit, upper_limit, 0.1)
 
-    h, w = img.shape[:2]
-    center = (w // 2, h // 2)
-    M = cv2.getRotationMatrix2D(center, best_angle, 1.0)
-    corrected = cv2.warpAffine(
-        img, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
-    )
+    return best_angle, rotate_image(img, best_angle)
 
-    return best_angle, corrected
+
+def rotation_matrix(img, angle):
+    """The 2x3 matrix that `rotate` uses: a rotation about the image centre."""
+    h, w = img.shape[:2]
+    return cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1.0)
+
+
+def rotate_image(img, angle):
+    """Rotates `img` by `angle` degrees about its centre, keeping its size."""
+    h, w = img.shape[:2]
+    return cv2.warpAffine(
+        img,
+        rotation_matrix(img, angle),
+        (w, h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
 
 
 def downsize(image, max_width=2550, max_height=3300):
