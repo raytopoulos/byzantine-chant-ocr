@@ -14,11 +14,29 @@ sys.path.append("../src")
 from model_metadata import load_metadata
 
 
+class WithEmbedding(torch.nn.Module):
+    """
+    MobileNetV2 that also returns its embedding: the pooled 1280 features
+    the classifier reads. Same weights, so "output" is unchanged; the
+    embedding lets the app compare shapes (e.g. with the user's corrections).
+    """
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, x):
+        features = self.model.features(x)
+        pooled = torch.nn.functional.adaptive_avg_pool2d(features, (1, 1))
+        embedding = torch.flatten(pooled, 1)
+        return self.model.classifier(embedding), embedding
+
+
 def convert_to_onnx(model, onnx_path):
     # Export on CPU: PyTorch CUDA matmul uses TF32 (10-bit mantissa) while ORT
     # CPU uses full fp32, so verify=True would flag spurious ~1e-2 drift on a
     # CUDA-loaded model. The exported .onnx is device-agnostic regardless.
-    model = model.cpu()
+    model = WithEmbedding(model.cpu())
     model.eval()
 
     size = 224
@@ -28,7 +46,7 @@ def convert_to_onnx(model, onnx_path):
         model,
         (dummy_input,),
         input_names=["input"],
-        output_names=["output"],
+        output_names=["output", "embedding"],
         # Positional tuple, not a dict: dict keys for dynamic_shapes must match the
         # forward() parameter name ("x" for MobileNetV2), not input_names.
         dynamic_shapes=({0: "batch", 2: "height", 3: "width"},),
@@ -38,6 +56,7 @@ def convert_to_onnx(model, onnx_path):
     # src/ocr.py hardcodes these strings, so guard the contract.
     assert onnx_program.model.graph.inputs[0].name == "input"
     assert onnx_program.model.graph.outputs[0].name == "output"
+    assert onnx_program.model.graph.outputs[1].name == "embedding"
     onnx_program.save(onnx_path, external_data=False)
 
 
