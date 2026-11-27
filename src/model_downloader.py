@@ -13,7 +13,7 @@ def download_latest_model(out_dir: Path):
     """
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    owner = "neanes"
+    owner = "raytopoulos"
     repo = "byzantine-chant-ocr"
     branch = "master"
 
