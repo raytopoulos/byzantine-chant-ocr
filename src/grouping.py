@@ -1,5 +1,6 @@
 from analysis_models import ContourMatch, PageAnalysis
 from interpretation_options import InterpretationOptions
+from neanes_labels import is_martyria_note
 
 
 class AugmentedContourMatch(ContourMatch):
@@ -186,6 +187,7 @@ def group_matches(
         m.is_martyria = (
             m.label.startswith("martyria")
             and not m.label.startswith("martyria_root")
+            and not is_martyria_note(m.label)
             and m.confidence > options.martyria_confidence_threshold
         )
 

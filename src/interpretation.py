@@ -297,9 +297,9 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
                 e.neume = TempoSign.VeryQuick
             elif has(g, "argon"):
                 e.neume = TempoSign.Moderate
-            elif has(g, "diargon"):
-                e.neume = TempoSign.Slow
             elif has(g, "triargon"):
+                e.neume = TempoSign.Slow
+            elif has(g, "diargon"):
                 e.neume = TempoSign.Slower
             else:
                 e.neume = TempoSign.VerySlow

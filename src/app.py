@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from analysis_models import Analysis
+from correction_store import CorrectionStore
 from detection_viewer import (
     VIEW_INPUT,
     VIEW_PREPROCESSED,
@@ -933,6 +934,12 @@ class MyWidget(QWidget):
 
 
 def launch_normal():
+    try:
+        CorrectionStore(get_datadir()).ensure()
+    except OSError:
+        # The app works without it; only remembering corrections doesn't
+        traceback.print_exc()
+
     app = QApplication([])
 
     widget = MyWidget()

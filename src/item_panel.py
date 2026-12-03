@@ -3,7 +3,15 @@ The "Selected item" panel on the left in step 3. It shows what a clicked box
 or removed region is, what the model thinks it is, and lets it be corrected.
 """
 
-from PySide6.QtWidgets import QComboBox, QGroupBox, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QComboBox,
+    QCompleter,
+    QGroupBox,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+)
 
 from detection_viewer import (
     CHOICE_IGNORE,
@@ -15,6 +23,7 @@ from detection_viewer import (
     DetectionViewer,
     Selection,
 )
+from neanes_labels import extra_labels, is_used_in_notes
 
 
 class ItemPanel(QGroupBox):
@@ -22,6 +31,7 @@ class ItemPanel(QGroupBox):
         super().__init__("Selected item")
         self.viewer = viewer
         self.classes: list[str] = []
+        self.extra: set[str] = set()  # Neanes IDs the model does not know
 
         self.lblHint = QLabel("Click a box or a red region on the preview.")
         self.lblHint.setWordWrap(True)
@@ -39,8 +49,18 @@ class ItemPanel(QGroupBox):
         self.cmbChoice.setToolTip(
             "Lyric text: remove it, like the rest of the text.\n"
             "Ignore: not a neume, leave it out of the notes.\n"
-            "A neume: use this label (counts as 100% confident)."
+            "A neume: use this label (counts as 100% confident).\n"
+            "Below the model's classes are the Neanes IDs it does not know.\n"
+            "Type to search."
         )
+        # Over 200 entries: typing filters them by any part of the name
+        self.cmbChoice.setEditable(True)
+        self.cmbChoice.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        completer = self.cmbChoice.completer()
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.cmbChoice.lineEdit().editingFinished.connect(self._reset_text)
         # activated fires only for the user's choice, not for setCurrentIndex
         self.cmbChoice.activated.connect(self._on_choice)
 
@@ -71,7 +91,24 @@ class ItemPanel(QGroupBox):
         self.cmbChoice.insertSeparator(2)
         for c in self.classes:
             self.cmbChoice.addItem(c, c)
+        groups = extra_labels(self.classes)
+        self.extra = {label for labels in groups.values() for label in labels}
+        for title, labels in groups.items():
+            self._add_heading(f"Neanes: {title}")
+            for label in labels:
+                self.cmbChoice.addItem(label, label)
         self.cmbChoice.blockSignals(False)
+
+    def _add_heading(self, text):
+        self.cmbChoice.addItem(f"— {text} —")
+        item = self.cmbChoice.model().item(self.cmbChoice.count() - 1)
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+
+    def _reset_text(self):
+        """Drops search text that was typed without choosing an entry."""
+        self.cmbChoice.setEditText(
+            self.cmbChoice.itemText(self.cmbChoice.currentIndex())
+        )
 
     def _on_choice(self, index):
         choice = self.cmbChoice.itemData(index)
@@ -110,6 +147,8 @@ class ItemPanel(QGroupBox):
                 state = "not classified"
             elif m.user_set:
                 state = "set by you (100%)"
+                if m.label in self.extra and not is_used_in_notes(m.label):
+                    state += "<br>Saved as a label, but not used in the notes yet"
             elif self.viewer.is_ignored(m):
                 state = (
                     f"ignored: {m.confidence:.0%} is not above "
