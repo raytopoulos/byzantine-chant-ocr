@@ -89,7 +89,8 @@ class ItemPanel(QGroupBox):
         self.btnSure = QPushButton("I'm sure")
         self.btnSure.setToolTip(
             "Accept what the model recognized, at 100% confidence, so it is\n"
-            "kept even if it is below the minimum confidence or was removed."
+            "kept even if it is below the minimum confidence or was removed.\n"
+            "If the label was filled in from memory: accept that label."
         )
         self.btnSure.clicked.connect(self.viewer.confirm_selection)
 
@@ -199,6 +200,11 @@ class ItemPanel(QGroupBox):
                 state = "set by you (100%)"
                 if m.label in self.extra and not is_used_in_notes(m.label):
                     state += "<br>Saved as a label, but not used in the notes yet"
+            elif m.memory_similarity is not None:
+                state = (
+                    "filled in from your corrections "
+                    f"(similarity {m.memory_similarity:.2f})"
+                )
             elif self.viewer.is_ignored(m):
                 state = (
                     f"ignored: {m.confidence:.0%} is not above "

@@ -5,6 +5,7 @@ import yaml
 
 import util
 from analysis_models import Analysis, Circle, ContourMatch, PageAnalysis, Rect
+from embeddings import has_embedding
 from interpretation import interpret_page_analysis
 from interpretation_options import InterpretationOptions
 from model import transform
@@ -189,6 +190,7 @@ def recognize_page(page, model, metadata, interpretation_options=None):
         interpretation_options = InterpretationOptions()
 
     recognize_contours(page.matches, model, metadata.classes)
+    page.embedding_version = str(metadata.model_version)
     interpret_page_analysis(page, interpretation_options)
 
 
@@ -471,24 +473,35 @@ def sort_matches(matches):
 
 def classify(test_image, model, classes):
     """Returns (label, confidence) for one model input from make_test_image."""
+    return classify_and_embed(test_image, model, classes, False)[:2]
+
+
+def classify_and_embed(test_image, model, classes, with_embedding=True):
+    """Returns (label, confidence, embedding or None)."""
     img = cv2.cvtColor(test_image, cv2.COLOR_GRAY2RGB)
 
     img = transform(img)
 
-    output = model.run(["output"], {"input": img.astype(np.float32)})
+    names = ["output", "embedding"] if with_embedding else ["output"]
+    output = model.run(names, {"input": img.astype(np.float32)})
 
     probabilities = np.exp(output[0][0]) / np.sum(np.exp(output[0][0]))  # Softmax
     class_id = np.argmax(probabilities)
 
-    return classes[class_id], probabilities[class_id].item()
+    embedding = output[1][0] if with_embedding else None
+    return classes[class_id], probabilities[class_id].item(), embedding
 
 
 def recognize_contours(matches, model, classes):
+    with_embedding = has_embedding(model)
+
     for m in matches:
         if m.test_image is None or m.test_image.size == 0:
             continue
 
-        m.label, m.confidence = classify(m.test_image, model, classes)
+        m.label, m.confidence, m.embedding = classify_and_embed(
+            m.test_image, model, classes, with_embedding
+        )
 
         # What the model said, kept when the label is corrected by hand
         m.predicted_label = m.label

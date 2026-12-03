@@ -59,6 +59,7 @@ COLOR_HIGH = QColor(0, 160, 60)
 COLOR_KEPT = QColor(230, 130, 0)
 COLOR_IGNORED = QColor(200, 0, 170)
 COLOR_USER = QColor(20, 90, 255)
+COLOR_MEMORY = QColor(0, 150, 190)
 COLOR_SELECTION = QColor(255, 200, 0)
 COLOR_UNCLASSIFIED = QColor(140, 140, 140)
 COLOR_REMOVED = QColor(230, 20, 20)
@@ -360,8 +361,8 @@ class Selection:
 
 
 def dropped_by_text_removal(sel: Selection) -> bool:
-    """False if it was the user who marked the region as text."""
-    return page_edits.REASON_USER not in sel.reasons
+    """False if the user, or autofill, marked the region as text."""
+    return not {page_edits.REASON_USER, page_edits.REASON_MEMORY} & set(sel.reasons)
 
 
 class DetectionViewer(QWidget):
@@ -753,6 +754,8 @@ class DetectionViewer(QWidget):
         m = sel.match
         if m.user_ignored:
             return m.predicted_label is not None
+        if m.memory_similarity is not None:
+            return True
         return m.label is not None and m.confidence < 1.0 and self.is_ignored(m)
 
     def _corrected(self, page, match, choice, restored=False):
@@ -768,6 +771,20 @@ class DetectionViewer(QWidget):
 
     def _set_selection(self, sel):
         self.selection = sel
+        self._notify_selection()
+
+    def matches_changed(self):
+        """Redraws after labels were changed from outside, e.g. by autofill."""
+        sel = self.selection
+        if sel is not None:
+            if sel.is_region:
+                found = tuple(sel.rect) in self.group_removed_regions(sel.page)
+            else:
+                found = any(m is sel.match for m in sel.page.matches)
+            if not found:
+                self.selection = None
+        if self.view_mode == VIEW_RESULTS and self.pages:
+            self.render_page()
         self._notify_selection()
 
     def _notify_selection(self):
@@ -1005,6 +1022,7 @@ class DetectionViewer(QWidget):
             f'<span style="color:{COLOR_IGNORED.name()}">■</span> ignored, '
             f"≤{self.min_confidence:.0%} "
             f'<span style="color:{COLOR_USER.name()}">■</span> set by you '
+            f'<span style="color:{COLOR_MEMORY.name()}">■</span> from memory '
             f'<span style="color:{COLOR_REMOVED.name()}">■</span> removed '
             f'<span style="color:{COLOR_BASELINE.name()}">—</span> baseline '
             f'<span style="color:{COLOR_TEXTLINE.name()}">—</span> text line'
@@ -1252,6 +1270,8 @@ class DetectionViewer(QWidget):
             return COLOR_UNCLASSIFIED
         if m.user_set:
             return COLOR_USER
+        if m.memory_similarity is not None:
+            return COLOR_MEMORY
         if self.is_ignored(m):
             return COLOR_IGNORED
         if m.confidence >= HIGH_CONFIDENCE:
@@ -1319,6 +1339,11 @@ class DetectionViewer(QWidget):
             tooltip = f"#{m.id} {m.label} ({m.confidence:.1%})\nline {m.line}"
             if m.user_set:
                 tooltip += "\nset by you"
+            elif m.memory_similarity is not None:
+                tooltip += (
+                    "\nfilled in from your corrections "
+                    f"(similarity {m.memory_similarity:.2f})"
+                )
             elif self.is_ignored(m):
                 tooltip += (
                     f"\nignored: not above min confidence {self.min_confidence:.0%}"
@@ -1341,6 +1366,8 @@ class DetectionViewer(QWidget):
                 caption = "ignored"
             elif m.user_set:
                 caption = f"{m.label} ✓"
+            elif m.memory_similarity is not None:
+                caption = f"{m.label} (memory)"
             else:
                 caption = f"{m.label} {m.confidence:.0%}"
             text = self.scene.addSimpleText(caption)

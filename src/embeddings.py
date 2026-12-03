@@ -80,6 +80,13 @@ class Embeddings:
         )
         write_atomically(Path(path), buffer.getvalue())
 
+    @property
+    def directions(self):
+        """The vectors scaled to length 1."""
+        if self._directions is None:
+            self._directions = normalize(self.vectors)
+        return self._directions
+
     def __len__(self):
         return len(self.labels)
 
@@ -130,10 +137,7 @@ class Embeddings:
         judged by its closest example only: the known labels have from 1 to
         hundreds of examples, so in a vote the big ones would win too often.
         """
-        if self._directions is None:
-            self._directions = normalize(self.vectors)
-
-        similarities = self._directions @ normalize(check_vector(vector))
+        similarities = self.directions @ normalize(check_vector(vector))
 
         ranking = {}
         for i in np.argsort(-similarities, kind="stable"):

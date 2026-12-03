@@ -15,6 +15,7 @@ from analysis_models import Circle, ContourMatch, PageAnalysis, Rect
 from ocr import assign_lines_to_matches, make_test_image, sort_matches
 
 REASON_USER = "marked as lyric by you"
+REASON_MEMORY = "looks like lyric text you corrected"
 
 
 def rect_of(match: ContourMatch) -> tuple:
@@ -33,6 +34,7 @@ def set_label(match: ContourMatch, label: str):
     match.confidence = 1.0
     match.user_set = True
     match.user_ignored = False
+    match.memory_similarity = None
 
 
 def confirm(match: ContourMatch):
@@ -48,13 +50,18 @@ def ignore(match: ContourMatch):
     match.confidence = 0
     match.user_set = True
     match.user_ignored = True
+    match.memory_similarity = None
 
 
 def mark_as_lyric(page: PageAnalysis, match: ContourMatch) -> tuple:
     """Removes a detection as lyric text. Returns its rect."""
+    return remove_as_lyric(page, match, REASON_USER)
+
+
+def remove_as_lyric(page: PageAnalysis, match: ContourMatch, reason) -> tuple:
     rect = rect_of(match)
     page.matches.remove(match)
-    page.removed_regions.append((rect, REASON_USER))
+    page.removed_regions.append((rect, reason))
 
     if page.image_with_text_removed is not None:
         x, y, w, h = rect
@@ -98,6 +105,14 @@ def restore_region(page: PageAnalysis, rect, label=None, predict=None):
         return None
     set_label(match, label)
 
+    put_back(page, match)
+    return match
+
+
+def put_back(page: PageAnalysis, match: ContourMatch):
+    """Makes a detection of a removed region."""
+    rect = rect_of(match)
+    x, y, w, h = rect
     page.removed_regions = [
         (r, reason) for r, reason in page.removed_regions if tuple(r) != rect
     ]
@@ -114,4 +129,3 @@ def restore_region(page: PageAnalysis, rect, label=None, predict=None):
     page.matches.append(match)
     sort_matches(page.matches)
     renumber(page)
-    return match

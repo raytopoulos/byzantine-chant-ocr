@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import autofill
 from analysis_models import Analysis
 from corrections_memory import CorrectionsMemory, create_missing_files
 from detection_viewer import (
@@ -236,6 +237,18 @@ class MyWidget(QWidget):
         )
         self.chkUseMemory.toggled.connect(self.on_use_memory_toggled)
 
+        self.chkAutofill = QCheckBox("Autofill Memory", self)
+        self.chkAutofill.setToolTip(
+            "Use the labels of your corrections right away for signs that look\n"
+            "like them, on every page, instead of only suggesting them.\n"
+            "Filled-in labels are not remembered as corrections.\n"
+            "Turn it off to undo them."
+        )
+        self.chkAutofill.toggled.connect(self.refresh_autofill)
+        self.layoutAutofill = QHBoxLayout()
+        self.layoutAutofill.setContentsMargins(20, 0, 0, 0)
+        self.layoutAutofill.addWidget(self.chkAutofill)
+
         self.btnSelectModel = QPushButton("Select Model")
         self.btnSelectModel.clicked.connect(self.choose_model)
         self.txtSelectModel = QLineEdit("current_model.onnx")
@@ -351,9 +364,7 @@ class MyWidget(QWidget):
         self.viewer.setMinimumWidth(500)
         self.viewer.min_confidence = self.spnMinConfidence.value()
         self.viewer.on_masks_changed = self.on_masks_changed
-        self.viewer.on_edited = lambda: self.viewer.lblStatus.setText(
-            "Edited. Press Save… to write the corrected notes."
-        )
+        self.viewer.on_edited = self.on_edited
 
         self.itemPanel = ItemPanel(self.viewer)
         self.itemPanel.suggest = self.suggest_labels
@@ -424,6 +435,7 @@ class MyWidget(QWidget):
         self.controlsLayout.addLayout(self.layoutMinConfidence)
         self.controlsLayout.addLayout(self.layoutMartyriaConfidence)
         self.controlsLayout.addWidget(self.chkUseMemory)
+        self.controlsLayout.addLayout(self.layoutAutofill)
         self.controlsLayout.addWidget(self.chkUseLatestModel)
         self.controlsLayout.addWidget(self.btnUpdateModel)
         self.controlsLayout.addWidget(self.widgetSelectModel)
@@ -571,6 +583,7 @@ class MyWidget(QWidget):
             w.setEnabled(tuning)
         for w in (
             self.chkUseMemory,
+            self.chkAutofill,
             self.chkUseLatestModel,
             self.btnUpdateModel,
             self.btnSelectMetadata,
@@ -793,6 +806,7 @@ class MyWidget(QWidget):
         )
         self.itemPanel.set_classes(self.metadata.classes)
         self.show_step(STEP_RESULTS)
+        self.refresh_autofill()
 
     # ---- corrections memory --------------------------------------------
 
@@ -814,8 +828,26 @@ class MyWidget(QWidget):
     def on_use_memory_toggled(self, on):
         if on and self.model is not None:
             self.open_memory()
-        # Show or hide the suggestions for what is selected
-        self.itemPanel.show_selection(self.viewer.selection)
+        self.chkAutofill.setVisible(self.chkUseMemory.isChecked())
+        # Also shows or hides the suggestions for what is selected
+        self.refresh_autofill()
+
+    def refresh_autofill(self, *_):
+        """Fills in or undoes labels after the memory or the option changed."""
+        pages = [p for p in self.pages if p.recognized]
+        on = self.memory_in_use() and self.chkAutofill.isChecked()
+        count = autofill.refresh(pages, self.memory if on else None)
+        self.viewer.matches_changed()
+        if on and self.step == STEP_RESULTS:
+            self.viewer.lblStatus.setText(f"{count} filled in from memory.")
+
+    def on_edited(self):
+        status = "Edited. Press Save… to write the corrected notes."
+        if self.memory_in_use() and self.chkAutofill.isChecked():
+            self.refresh_autofill()
+            # Short, to leave room for the legend
+            status = f"Edited, {self.viewer.lblStatus.text()} Press Save…"
+        self.viewer.lblStatus.setText(status)
 
     def memory_in_use(self):
         return self.memory is not None and self.chkUseMemory.isChecked()

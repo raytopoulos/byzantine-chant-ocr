@@ -14,6 +14,11 @@ class ContourMatch:
         # Set by hand in the editor: label confirmed or changed, or ignored
         self.user_set: bool = False
         self.user_ignored: bool = False
+        # The model's embedding of the test image. Not serialized.
+        self.embedding = None
+        # Set if the label was filled in from the corrections memory: how much
+        # the sign looks like the correction (see autofill)
+        self.memory_similarity: float | None = None
 
     def to_dict(self):
         return {
@@ -40,6 +45,10 @@ class PageAnalysis:
         self.deskew_angle = None
         # Whether the matches have been classified yet. Not serialized.
         self.recognized = False
+        # The version of the model the matches' embeddings came from, and the
+        # matches that autofill removed as lyric text. Not serialized.
+        self.embedding_version = None
+        self.filled_lyrics = []
         self.original_page_num = None
         self.page_area = None
         self.interpreted_groups = []
