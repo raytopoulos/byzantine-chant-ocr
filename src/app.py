@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 import autofill
+import lyrics
 import page_edits
 from analysis_models import Analysis
 from corrections_memory import CorrectionsMemory, create_missing_files
@@ -55,6 +56,7 @@ from ocr import (
     save_analysis,
     write_analysis_to_stream,
 )
+from tesseract import TesseractMissing, load_tesseract
 from version import __version__
 
 STEP_INPUT, STEP_PREPROCESSED, STEP_RESULTS = 1, 2, 3
@@ -189,6 +191,28 @@ class RecognizeThread(QThread):
                 )
                 page.recognized = True
 
+            self.finished.emit()
+        except:
+            self.error.emit(traceback.format_exc())
+
+
+class LyricsThread(QThread):
+    """Reads syllables, given as (page, boxes), with Tesseract."""
+
+    error = Signal(str)
+    finished = Signal()
+
+    def __init__(self, syllables, reader):
+        super().__init__()
+        self.syllables = syllables
+        self.reader = reader
+        self.words = []
+
+    def run(self):
+        try:
+            self.words = self.reader.read_words(
+                [lyrics.syllable_image(page, boxes) for page, boxes in self.syllables]
+            )
             self.finished.emit()
         except:
             self.error.emit(traceback.format_exc())
@@ -353,6 +377,15 @@ class MyWidget(QWidget):
         self.layoutClose.addWidget(self.lblClose)
         self.layoutClose.addWidget(self.spnClose)
 
+        self.chkTesseract = QCheckBox("Detect Lyrics with Tesseract", self)
+        self.chkTesseract.setToolTip(
+            "Read the text in the red boxes after OCR, and show it with its\n"
+            "confidence. Save… also writes it to lyrics.json, in the folder\n"
+            "with the corrections.\n"
+            "Needs Tesseract to be installed separately."
+        )
+        self.chkTesseract.toggled.connect(self.on_tesseract_toggled)
+
         self.pdf_doc = None
         self.viewer = DetectionViewer()
         self.viewer.setMinimumWidth(500)
@@ -389,6 +422,7 @@ class MyWidget(QWidget):
         self.metadata = None
         self.reference_path = None  # known embeddings, next to the model
         self.memory = None  # CorrectionsMemory, once there is a model
+        self.tesseract = None  # while it is turned on
 
         self.lblStep = QLabel()
         self.lblStep.setStyleSheet("font-weight: bold; font-size: 11pt")
@@ -425,6 +459,7 @@ class MyWidget(QWidget):
         self.controlsLayout.addLayout(self.layoutDeskew)
         self.controlsLayout.addLayout(self.layoutDespeckle)
         self.controlsLayout.addLayout(self.layoutClose)
+        self.controlsLayout.addWidget(self.chkTesseract)
         self.controlsLayout.addLayout(self.layoutMinConfidence)
         self.controlsLayout.addLayout(self.layoutMartyriaConfidence)
         self.controlsLayout.addWidget(self.chkUseMemory)
@@ -544,7 +579,7 @@ class MyWidget(QWidget):
 
     def update_step_ui(self):
         step = self.step
-        busy = self.worker is not None and self.worker.isRunning()
+        busy = self.worker is not None
         has_input = bool(self.infile_path)
 
         self.lblStep.setText(f"Step {step} of 3 · {STEP_TITLES[step]}")
@@ -574,6 +609,7 @@ class MyWidget(QWidget):
         ):
             w.setEnabled(tuning)
         for w in (
+            self.chkTesseract,
             self.chkUseMemory,
             self.chkAutofill,
             self.chkUseLatestModel,
@@ -808,14 +844,80 @@ class MyWidget(QWidget):
         for page in worker.pages:
             page_edits.apply_carried(page, self.viewer.predict)
 
-        if self.pending_reprocess:
-            # A mask was painted in the meantime
-            pending, self.pending_reprocess = self.pending_reprocess, set()
-            self.request_reprocess(pending)
+        if self.resume_reprocess():
             return
 
         self.show_step(STEP_RESULTS)
         self.refresh_autofill()
+
+    def resume_reprocess(self):
+        """Reprocesses pages that were masked while a worker was running."""
+        if not self.pending_reprocess:
+            return False
+        pending, self.pending_reprocess = self.pending_reprocess, set()
+        self.request_reprocess(pending)
+        return True
+
+    # ---- lyrics --------------------------------------------------------
+
+    def on_tesseract_toggled(self, on):
+        """Only stays on if Tesseract can be used."""
+        if not on:
+            self.tesseract = None
+            for page in self.pages:
+                page.lyrics = {}
+            self.viewer.lyrics_changed()
+            return
+        try:
+            self.tesseract = load_tesseract()
+        except TesseractMissing as e:
+            self.chkTesseract.setChecked(False)
+            self.display_error(f"Lyrics can't be detected with Tesseract.\n\n{e}")
+            return
+        self.read_lyrics()
+
+    def read_lyrics(self):
+        """Reads what isn't read yet, after OCR or after boxes have changed."""
+        if self.tesseract is None:
+            return
+        if self.worker is not None and self.worker.isRunning():
+            return  # called again when it is done
+
+        syllables = [
+            (page, boxes)
+            for page in self.pages
+            if page.recognized
+            for boxes in lyrics.update(page)
+        ]
+        self.viewer.lyrics_changed()
+        if not syllables:
+            return
+
+        worker = LyricsThread(syllables, self.tesseract)
+        worker.error.connect(lambda msg: self.on_lyrics_error(worker, msg))
+        worker.finished.connect(lambda: self.on_lyrics_finished(worker))
+        self.worker = worker
+        self.update_step_ui()
+        worker.start()
+
+    def on_lyrics_finished(self, worker):
+        if worker is not self.worker:
+            return  # QThread emits `finished` too, after run() did
+        self.worker = None
+        for (page, boxes), word in zip(worker.syllables, worker.words):
+            page.lyric_readings[boxes] = lyrics.match_letters(page, boxes, word)
+        self.update_step_ui()
+        if not self.resume_reprocess():
+            self.read_lyrics()  # boxes may have changed in the meantime
+
+    def on_lyrics_error(self, worker, msg):
+        if worker is not self.worker:
+            return
+        self.worker = None
+        self.chkTesseract.setChecked(False)
+        self.update_step_ui()
+        self.display_error(f"Lyrics can't be detected with Tesseract.\n\n{msg}")
+        self.resume_reprocess()
 
     # ---- corrections memory --------------------------------------------
 
@@ -849,6 +951,7 @@ class MyWidget(QWidget):
         self.viewer.matches_changed()
         if on and self.step == STEP_RESULTS:
             self.viewer.lblStatus.setText(f"{count} filled in from memory.")
+        self.read_lyrics()
 
     def on_edited(self):
         status = "Edited. Press Save… to write the corrected notes."
@@ -856,6 +959,8 @@ class MyWidget(QWidget):
             self.refresh_autofill()
             # Short, to leave room for the legend
             status = f"Edited, {self.viewer.lblStatus.text()} Press Save…"
+        else:
+            self.read_lyrics()
         self.viewer.lblStatus.setText(status)
 
     def memory_in_use(self):
@@ -971,6 +1076,19 @@ class MyWidget(QWidget):
                     f"The notes were saved, but not the corrections memory:\n{e}"
                 )
 
+        if self.tesseract is not None:
+            try:
+                count = lyrics.save(
+                    get_datadir(),
+                    self.pages,
+                    self.sources,
+                    self.infile_path,
+                    self.tesseract,
+                )
+                status += f". Lyric boxes in lyrics.json: {count}"
+            except Exception as e:
+                self.display_error(f"The notes were saved, but not the lyrics:\n{e}")
+
         self.viewer.lblStatus.setText(status)
 
     def display_error(self, msg):
@@ -1074,6 +1192,7 @@ class MyWidget(QWidget):
 def launch_normal():
     try:
         create_missing_files(get_datadir())
+        lyrics.create_missing_file(get_datadir())
     except OSError:
         # The app works without it; only remembering corrections doesn't
         traceback.print_exc()

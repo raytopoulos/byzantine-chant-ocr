@@ -52,6 +52,12 @@ class PageAnalysis:
         # Corrections made before the page was reprocessed, to be made again
         # once it is recognized (see page_edits.carry_over). Not serialized.
         self.carried_edits = []
+        # The lyrics, if they are read with Tesseract (see lyrics): box -> Reading,
+        # the same for every syllable read so far, and how the removed regions
+        # were last divided into syllables. Not serialized.
+        self.lyrics = {}
+        self.lyric_readings = {}
+        self.lyric_syllables = None
         self.original_page_num = None
         self.page_area = None
         self.interpreted_groups = []

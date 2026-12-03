@@ -855,6 +855,14 @@ class DetectionViewer(QWidget):
             self.render_page()
         self._notify_selection()
 
+    def lyrics_changed(self):
+        """Redraws after the text in the removed regions was read."""
+        if self.view_mode == VIEW_RESULTS and self.pages and self._stroke is None:
+            status = self.lblStatus.text()
+            self.render_page()
+            self.lblStatus.setText(status)
+            self._notify_selection()
+
     def _notify_selection(self):
         if self.on_selection_changed is not None:
             self.on_selection_changed(self.selection)
@@ -1074,7 +1082,15 @@ class DetectionViewer(QWidget):
 
         removed = self.group_removed_regions(page)
         if self._regions_shown():
-            self.draw_removed(removed)
+            self.draw_removed(removed, page.lyrics)
+        if (
+            self.chkLabels.isChecked()
+            and self.cmbBackground.currentIndex() != BACKGROUND_TEXT_REMOVED
+        ):
+            for (x, y, _, _), reading in page.lyrics.items():
+                self.draw_caption(
+                    x, y, f"{reading.text} {reading.confidence:.0%}", COLOR_REMOVED
+                )
 
         shown = 0
         ignored = 0
@@ -1411,14 +1427,18 @@ class DetectionViewer(QWidget):
                 reasons.append(reason)
         return regions
 
-    def draw_removed(self, regions: dict):
+    def draw_removed(self, regions: dict, lyrics: dict | None = None):
         pen = QPen(COLOR_REMOVED, 1.5)
         pen.setCosmetic(True)
         brush = QBrush(COLOR_REMOVED_FILL)
         for (x, y, w, h), reasons in regions.items():
             # cv2.rectangle fills (x, y)..(x + w, y + h) inclusive
             item = self.scene.addRect(QRectF(x, y, w + 1, h + 1), pen, brush)
-            item.setToolTip("Removed: " + ", ".join(reasons))
+            tooltip = "Removed: " + ", ".join(reasons)
+            reading = (lyrics or {}).get((x, y, w, h))
+            if reading is not None:
+                tooltip += f"\nText: {reading.text} ({reading.confidence:.1%})"
+            item.setToolTip(tooltip)
 
     def draw_selection(self, sel: Selection):
         x, y, w, h = sel.bounds()
@@ -1468,16 +1488,18 @@ class DetectionViewer(QWidget):
                 caption = f"{m.label} (memory)"
             else:
                 caption = f"{m.label} {m.confidence:.0%}"
-            text = self.scene.addSimpleText(caption)
-            font = QFont()
-            font.setPointSize(7)
-            text.setFont(font)
-            text.setBrush(QBrush(color))
-            # keep labels readable at any zoom level; the item's own transform
-            # is then in screen pixels, so lift the text to sit above the box
-            text.setFlag(QGraphicsItem.ItemIgnoresTransformations)
-            text.setTransform(
-                QTransform.fromTranslate(0, -text.boundingRect().height())
-            )
-            text.setPos(r.x, r.y)
-            text.setToolTip(tooltip)
+            self.draw_caption(r.x, r.y, caption, color).setToolTip(tooltip)
+
+    def draw_caption(self, x, y, caption: str, color: QColor):
+        """Writes a label above the box whose top left corner is (x, y)."""
+        text = self.scene.addSimpleText(caption)
+        font = QFont()
+        font.setPointSize(7)
+        text.setFont(font)
+        text.setBrush(QBrush(color))
+        # keep labels readable at any zoom level; the item's own transform
+        # is then in screen pixels, so lift the text to sit above the box
+        text.setFlag(QGraphicsItem.ItemIgnoresTransformations)
+        text.setTransform(QTransform.fromTranslate(0, -text.boundingRect().height()))
+        text.setPos(x, y)
+        return text

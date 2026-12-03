@@ -3,6 +3,8 @@ The "Selected item" panel on the left in step 3. It shows what a clicked box
 or removed region is, what the model thinks it is, and lets it be corrected.
 """
 
+from html import escape
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
@@ -184,10 +186,15 @@ class ItemPanel(QGroupBox):
 
         if sel.is_region:
             x, y, w, h = sel.rect
-            self.lblWhat.setText(
+            what = (
                 f"<b>Removed region</b> at {x}, {y} ({w}×{h})<br>"
                 f"Removed as: {', '.join(sel.reasons)}"
             )
+            reading = sel.page.lyrics.get(tuple(sel.rect))
+            if reading is not None:
+                what += f"<br>Text: <b>{escape(reading.text)}</b>"
+                what += f" {reading.confidence:.0%}"
+            self.lblWhat.setText(what)
             prediction = sel.prediction
             current = CHOICE_LYRIC
         else:
