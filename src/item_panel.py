@@ -4,6 +4,7 @@ or removed region is, what the model thinks it is, and lets it be corrected.
 """
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QComboBox,
     QCompleter,
@@ -25,6 +26,24 @@ from detection_viewer import (
 )
 from neanes_labels import extra_labels, is_used_in_notes
 
+COLOR_SUGGESTION = QColor(220, 40, 40)
+
+
+class ChoiceBox(QComboBox):
+    """Opens at the top, not at the current entry, if there are suggestions."""
+
+    def __init__(self):
+        super().__init__()
+        self.suggestion_count = 0
+
+    def showPopup(self):
+        super().showPopup()
+        if self.suggestion_count:
+            # Only scrolling isn't enough: on the first opening the list
+            # scrolls back to its highlighted entry a moment later
+            self.view().setCurrentIndex(self.model().index(0, 0))
+            self.view().scrollToTop()
+
 
 class ItemPanel(QGroupBox):
     def __init__(self, viewer: DetectionViewer):
@@ -32,6 +51,8 @@ class ItemPanel(QGroupBox):
         self.viewer = viewer
         self.classes: list[str] = []
         self.extra: set[str] = set()  # Neanes IDs the model does not know
+        # suggest(Selection, current label) -> [RankedLabel], set by the window
+        self.suggest = None
 
         self.lblHint = QLabel("Click a box or a red region on the preview.")
         self.lblHint.setWordWrap(True)
@@ -44,14 +65,15 @@ class ItemPanel(QGroupBox):
         self.lblModel.setToolTip("What the model recognized this shape as")
 
         self.lblChoice = QLabel("Classified as:")
-        self.cmbChoice = QComboBox()
+        self.cmbChoice = ChoiceBox()
         self.cmbChoice.setMaxVisibleItems(20)
         self.cmbChoice.setToolTip(
             "Lyric text: remove it, like the rest of the text.\n"
             "Ignore: not a neume, leave it out of the notes.\n"
             "A neume: use this label (counts as 100% confident).\n"
             "Below the model's classes are the Neanes IDs it does not know.\n"
-            "Type to search."
+            "Type to search.\n"
+            "Red: suggested by the corrections memory."
         )
         # Over 200 entries: typing filters them by any part of the name
         self.cmbChoice.setEditable(True)
@@ -86,6 +108,7 @@ class ItemPanel(QGroupBox):
         self.classes = sorted(classes)
         self.cmbChoice.blockSignals(True)
         self.cmbChoice.clear()
+        self.cmbChoice.suggestion_count = 0
         self.cmbChoice.addItem("Lyric text (remove)", CHOICE_LYRIC)
         self.cmbChoice.addItem("Ignore (not a neume)", CHOICE_IGNORE)
         self.cmbChoice.insertSeparator(2)
@@ -98,6 +121,33 @@ class ItemPanel(QGroupBox):
             for label in labels:
                 self.cmbChoice.addItem(label, label)
         self.cmbChoice.blockSignals(False)
+
+    def _set_suggestions(self, suggestions):
+        """Replaces the suggestions at the top of the list."""
+        box = self.cmbChoice
+        if box.suggestion_count:
+            for _ in range(box.suggestion_count + 1):  # and the separator
+                box.removeItem(0)
+
+        font = QFont(box.font())
+        font.setBold(True)
+        for i, ranked in enumerate(suggestions):
+            # Same text as the normal entry, e.g. for lyric text
+            index = box.findData(ranked.label)
+            box.insertItem(
+                i, box.itemText(index) if index >= 0 else ranked.label, ranked.label
+            )
+            source = "one of your corrections" if ranked.id else "a known sign"
+            box.setItemData(i, font, Qt.ItemDataRole.FontRole)
+            box.setItemData(i, QBrush(COLOR_SUGGESTION), Qt.ItemDataRole.ForegroundRole)
+            box.setItemData(
+                i,
+                f"Looks like {source} (similarity {ranked.similarity:.2f})",
+                Qt.ItemDataRole.ToolTipRole,
+            )
+        if suggestions:
+            box.insertSeparator(len(suggestions))
+        box.suggestion_count = len(suggestions)
 
     def _add_heading(self, text):
         self.cmbChoice.addItem(f"— {text} —")
@@ -176,11 +226,13 @@ class ItemPanel(QGroupBox):
                 "padding: 3px 6px; border-radius: 3px; font-weight: bold"
             )
 
+        self.cmbChoice.blockSignals(True)
+        # Never contains `current`, so findData finds the normal entry
+        self._set_suggestions(self.suggest(sel, current) if self.suggest else [])
         index = self.cmbChoice.findData(current)
         if index < 0 and current not in (CHOICE_LYRIC, CHOICE_IGNORE):
             self.cmbChoice.addItem(current, current)
             index = self.cmbChoice.count() - 1
-        self.cmbChoice.blockSignals(True)
         self.cmbChoice.setCurrentIndex(index)
         self.cmbChoice.blockSignals(False)
 

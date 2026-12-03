@@ -359,6 +359,11 @@ class Selection:
         return self.rect
 
 
+def dropped_by_text_removal(sel: Selection) -> bool:
+    """False if it was the user who marked the region as text."""
+    return page_edits.REASON_USER not in sel.reasons
+
+
 class DetectionViewer(QWidget):
     def __init__(self):
         super().__init__()
@@ -400,6 +405,9 @@ class DetectionViewer(QWidget):
         self.on_masks_changed = None  # (source index, view mode)
         self.on_selection_changed = None  # (Selection or None)
         self.on_edited = None  # ()
+        # A sign was given a label by hand, CHOICE_LYRIC and CHOICE_IGNORE
+        # included: (page, match, choice, whether text removal had dropped it)
+        self.on_corrected = None
 
         self.view_mode = None
         self._page_index = {VIEW_INPUT: 0, VIEW_PREPROCESSED: 0, VIEW_RESULTS: 0}
@@ -684,6 +692,7 @@ class DetectionViewer(QWidget):
                     if match is None:
                         return
                     page_edits.ignore(match)
+                    self._corrected(page, match, choice)
                     new = Selection(page, match=match)
                 else:
                     return  # already removed
@@ -693,9 +702,11 @@ class DetectionViewer(QWidget):
                 )
                 if match is None:
                     return
+                self._corrected(page, match, choice, dropped_by_text_removal(sel))
                 new = Selection(page, match=match)
         else:
             match = sel.match
+            self._corrected(page, match, choice)
             if choice == CHOICE_LYRIC:
                 rect = page_edits.mark_as_lyric(page, match)
                 new = Selection(page, rect=rect, reasons=[page_edits.REASON_USER])
@@ -724,9 +735,12 @@ class DetectionViewer(QWidget):
             )
             if match is None:
                 return
+            self._corrected(sel.page, match, match.label, dropped_by_text_removal(sel))
             self._after_edit(Selection(sel.page, match=match))
         else:
             page_edits.confirm(sel.match)
+            if sel.match.label is not None:
+                self._corrected(sel.page, sel.match, sel.match.label)
             self._after_edit(sel)
 
     def needs_confirmation(self, sel: Selection | None = None) -> bool:
@@ -740,6 +754,10 @@ class DetectionViewer(QWidget):
         if m.user_ignored:
             return m.predicted_label is not None
         return m.label is not None and m.confidence < 1.0 and self.is_ignored(m)
+
+    def _corrected(self, page, match, choice, restored=False):
+        if self.on_corrected is not None:
+            self.on_corrected(page, match, choice, restored)
 
     def _after_edit(self, new_selection):
         self.selection = new_selection

@@ -25,8 +25,9 @@ from PySide6.QtWidgets import (
 )
 
 from analysis_models import Analysis
-from correction_store import CorrectionStore
+from corrections_memory import CorrectionsMemory, create_missing_files
 from detection_viewer import (
+    CHOICE_IGNORE,
     VIEW_INPUT,
     VIEW_PREPROCESSED,
     VIEW_RESULTS,
@@ -225,6 +226,16 @@ class MyWidget(QWidget):
         self.btnUpdateModel = QPushButton("Check for Model Updates")
         self.btnUpdateModel.clicked.connect(self.update_model)
 
+        self.chkUseMemory = QCheckBox("Use Corrections Memory", self)
+        self.chkUseMemory.setChecked(True)
+        self.chkUseMemory.setToolTip(
+            "Remember the labels you set by hand, lyric text included, and\n"
+            "suggest them (in red) for signs that look alike.\n"
+            "They are written to disk when you press Save….\n"
+            "Off: only the model is used, and nothing is remembered."
+        )
+        self.chkUseMemory.toggled.connect(self.on_use_memory_toggled)
+
         self.btnSelectModel = QPushButton("Select Model")
         self.btnSelectModel.clicked.connect(self.choose_model)
         self.txtSelectModel = QLineEdit("current_model.onnx")
@@ -345,7 +356,9 @@ class MyWidget(QWidget):
         )
 
         self.itemPanel = ItemPanel(self.viewer)
+        self.itemPanel.suggest = self.suggest_labels
         self.viewer.on_selection_changed = self.itemPanel.show_selection
+        self.viewer.on_corrected = self.remember_correction
 
         # Preprocessing changes rerun step 2 live while it is shown
         for signal in (
@@ -369,6 +382,8 @@ class MyWidget(QWidget):
         self.pending_reprocess = set()
         self.model = None
         self.metadata = None
+        self.reference_path = None  # known embeddings, next to the model
+        self.memory = None  # CorrectionsMemory, once there is a model
 
         self.lblStep = QLabel()
         self.lblStep.setStyleSheet("font-weight: bold; font-size: 11pt")
@@ -408,6 +423,7 @@ class MyWidget(QWidget):
         self.controlsLayout.addLayout(self.layoutClose)
         self.controlsLayout.addLayout(self.layoutMinConfidence)
         self.controlsLayout.addLayout(self.layoutMartyriaConfidence)
+        self.controlsLayout.addWidget(self.chkUseMemory)
         self.controlsLayout.addWidget(self.chkUseLatestModel)
         self.controlsLayout.addWidget(self.btnUpdateModel)
         self.controlsLayout.addWidget(self.widgetSelectModel)
@@ -454,6 +470,7 @@ class MyWidget(QWidget):
             self.pages_key = None
             self.dirty_sources = set()
             self.step = STEP_INPUT
+            self.discard_unsaved_corrections()
 
             if self.pdf_doc is not None:
                 self.pdf_doc.close()
@@ -553,6 +570,7 @@ class MyWidget(QWidget):
         ):
             w.setEnabled(tuning)
         for w in (
+            self.chkUseMemory,
             self.chkUseLatestModel,
             self.btnUpdateModel,
             self.btnSelectMetadata,
@@ -767,11 +785,78 @@ class MyWidget(QWidget):
         self.worker = None
         self.model = worker.model
         self.metadata = worker.metadata
+        self.reference_path = Path(worker.model_path).parent / "reference.npz"
+        if self.chkUseMemory.isChecked():
+            self.open_memory()
         self.viewer.predict = lambda image: classify(
             image, self.model, self.metadata.classes
         )
         self.itemPanel.set_classes(self.metadata.classes)
         self.show_step(STEP_RESULTS)
+
+    # ---- corrections memory --------------------------------------------
+
+    def open_memory(self):
+        """Loads the corrections, or moves them to the current model."""
+        model = (self.model, self.metadata.model_version, self.reference_path)
+        try:
+            if self.memory is None:
+                self.memory = CorrectionsMemory(get_datadir(), *model)
+            elif self.memory.model is not self.model:
+                self.memory.set_model(*model)
+        except Exception as e:
+            self.display_error(
+                f"The corrections memory can't be used:\n{e}\n\n"
+                "It has been turned off. Recognition works as usual."
+            )
+            self.chkUseMemory.setChecked(False)
+
+    def on_use_memory_toggled(self, on):
+        if on and self.model is not None:
+            self.open_memory()
+        # Show or hide the suggestions for what is selected
+        self.itemPanel.show_selection(self.viewer.selection)
+
+    def memory_in_use(self):
+        return self.memory is not None and self.chkUseMemory.isChecked()
+
+    def suggest_labels(self, sel, current):
+        if not self.memory_in_use():
+            return []
+        if sel.is_region:
+            rect = sel.rect
+        else:
+            r = sel.match.bounding_rect
+            rect = (r.x, r.y, r.w, r.h)
+        return self.memory.suggest(sel.page, rect, current)
+
+    def remember_correction(self, page, match, choice, restored):
+        if not self.memory_in_use():
+            return
+        raw_image = self.sources[page.source_index]
+        try:
+            if choice == CHOICE_IGNORE:
+                # It says nothing about what the sign is, except that an
+                # earlier correction of it was wrong
+                id = self.memory.find_correction(page, raw_image, match)
+                if id is not None:
+                    self.memory.remove_correction(id)
+            else:
+                self.memory.add_correction(
+                    page, raw_image, self.infile_path, match, choice, restored
+                )
+        except Exception as e:
+            self.display_error(f"This correction could not be remembered:\n{e}")
+
+    def discard_unsaved_corrections(self):
+        """Like the edits to the notes, they are lost if they weren't saved."""
+        if self.memory is None or not self.memory.unsaved:
+            return
+        try:
+            self.memory.load()
+        except Exception as e:
+            self.memory = None
+            self.display_error(f"The corrections memory can't be read:\n{e}")
 
     def show_step(self, step):
         self.step = step
@@ -831,9 +916,19 @@ class MyWidget(QWidget):
             return
 
         notes = sum(len(p.interpreted_groups) for p in self.pages)
-        self.viewer.lblStatus.setText(
-            f"Saved {notes} groups to {os.path.basename(output_path)}"
-        )
+        status = f"Saved {notes} groups to {os.path.basename(output_path)}"
+
+        # Also if the memory was turned off after they were made
+        if self.memory is not None and self.memory.unsaved:
+            try:
+                self.memory.save()
+                status += f". Corrections in memory: {len(self.memory.entries)}"
+            except Exception as e:
+                self.display_error(
+                    f"The notes were saved, but not the corrections memory:\n{e}"
+                )
+
+        self.viewer.lblStatus.setText(status)
 
     def display_error(self, msg):
         QMessageBox.critical(
@@ -935,7 +1030,7 @@ class MyWidget(QWidget):
 
 def launch_normal():
     try:
-        CorrectionStore(get_datadir()).ensure()
+        create_missing_files(get_datadir())
     except OSError:
         # The app works without it; only remembering corrections doesn't
         traceback.print_exc()
