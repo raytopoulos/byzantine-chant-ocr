@@ -10,12 +10,18 @@ when the analysis is saved, so these edits end up in the output.
 """
 
 import cv2
+import numpy as np
 
 from analysis_models import Circle, ContourMatch, PageAnalysis, Rect
+from corrections_memory import overlap
 from ocr import assign_lines_to_matches, make_test_image, sort_matches
 
 REASON_USER = "marked as lyric by you"
 REASON_MEMORY = "looks like lyric text you corrected"
+
+# Boxes that overlap this much, before and after a page was reprocessed, are
+# the same sign
+SAME_SIGN_OVERLAP = 0.7
 
 
 def rect_of(match: ContourMatch) -> tuple:
@@ -129,3 +135,71 @@ def put_back(page: PageAnalysis, match: ContourMatch):
     page.matches.append(match)
     sort_matches(page.matches)
     renumber(page)
+
+
+def carry_over(old_pages: list[PageAnalysis], new_pages: list[PageAnalysis]):
+    """
+    Takes the corrections along when an input page is reprocessed, e.g. after
+    a mask was painted on it. The new pages aren't recognized yet, so they are
+    kept in `carried_edits` until apply_carried.
+    """
+    if len(old_pages) != len(new_pages):
+        return
+    for old, new in zip(old_pages, new_pages):
+        # Preprocessing may have scaled or rotated the page differently
+        to_new = new.transform @ np.linalg.inv(old.transform)
+        new.carried_edits = [
+            (move_rect(rect, to_new), label, kind)
+            for rect, label, kind in old.carried_edits + edits(old)
+        ]
+
+
+def edits(page: PageAnalysis) -> list[tuple]:
+    """The corrections on a page as (rect, label, "label"/"ignore"/"lyric")."""
+    result = [
+        (rect_of(m), m.label, "ignore" if m.user_ignored else "label")
+        for m in page.matches
+        if m.user_set
+    ]
+    result += [
+        (tuple(rect), None, "lyric")
+        for rect, reason in page.removed_regions
+        if reason == REASON_USER
+    ]
+    return result
+
+
+def move_rect(rect, transform) -> tuple:
+    x, y, w, h = rect
+    corners = np.array([[x, y, 1], [x + w, y, 1], [x, y + h, 1], [x + w, y + h, 1]])
+    moved = (corners @ transform.T)[:, :2]
+    (left, top), (right, bottom) = moved.min(axis=0), moved.max(axis=0)
+    return (left, top, right - left, bottom - top)
+
+
+def apply_carried(page: PageAnalysis, predict):
+    """
+    Makes the carried corrections again, now that the page is recognized.
+    Signs that changed shape or are gone, e.g. masked, are skipped.
+    """
+    for rect, label, kind in page.carried_edits:
+        match = max(page.matches, key=lambda m: overlap(rect_of(m), rect), default=None)
+        if match is None or overlap(rect_of(match), rect) < SAME_SIGN_OVERLAP:
+            if kind == "lyric":
+                continue
+            # It may have been brought back from the removed regions
+            regions = [tuple(r) for r, _ in page.removed_regions]
+            region = max(regions, key=lambda r: overlap(r, rect), default=None)
+            if region is None or overlap(region, rect) < SAME_SIGN_OVERLAP:
+                continue
+            match = restore_region(page, region, label, predict=predict)
+            if match is None:
+                continue
+
+        if kind == "lyric":
+            mark_as_lyric(page, match)
+        elif kind == "ignore":
+            ignore(match)
+        else:
+            set_label(match, label)
+    page.carried_edits = []

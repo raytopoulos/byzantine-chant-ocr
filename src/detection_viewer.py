@@ -2,15 +2,16 @@
 The page preview panel shown on the right side of the main window. It follows
 the three steps of the main window:
 
-1. Input: the pages as loaded. A crop rectangle can be dragged here.
+1. Input: the pages as loaded, with the crop box.
 2. Preprocessed: the binary pages, with the text removal (red) and baselines.
 3. Results: the same pages with the recognized detections. Clicking a box or
    a removed region selects it, so it can be corrected (see page_edits).
 
-Masks can be painted on the input and on the preprocessed pages (see
-page_mask): "faint strokes" areas get local thresholding, "ignore" areas are
-erased before OCR. Masks are stored per input page and mapped between the two
-views with each page's transform, since preprocessing scales and deskews.
+Masks can be painted in every step (see page_mask): "faint strokes" areas get
+local thresholding, "ignore" areas are erased before OCR. Masks are stored per
+input page and mapped between the views with each page's transform, since
+preprocessing scales and deskews. Painting on the results makes the main window
+go back to step 2, since the page has to be recognized again.
 """
 
 import cv2
@@ -20,6 +21,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QIcon,
     QImage,
     QKeySequence,
     QPainter,
@@ -77,12 +79,13 @@ MASK_COLORS = {
     MASK_IGNORE: COLOR_MASK_IGNORE,
 }
 
-# Brush tools, in the order of the brush combo box
-BRUSH_OFF = 0
-BRUSH_TOOLS = {1: MASK_FAINT, 2: MASK_IGNORE, 3: MASK_NONE}  # index -> value
 UNDO_LIMIT = 20
 
-DEFAULT_CROP = (0.03, 0.03, 0.97, 0.97)
+FULL_PAGE = (0.0, 0.0, 1.0, 1.0)
+
+# The entries of the background list
+BACKGROUND_PREPROCESSED = 0
+BACKGROUND_TEXT_REMOVED = 1
 
 VIEW_INPUT = 0
 VIEW_PREPROCESSED = 1
@@ -159,6 +162,16 @@ class MaskItem(QGraphicsItem):
         painter.drawImage(r, self.image, r)
 
 
+def color_icon(color: QColor) -> QIcon:
+    pixmap = QPixmap(16, 16)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    # Leaves a gap before the text
+    painter.fillRect(0, 2, 12, 12, QColor(color.red(), color.green(), color.blue()))
+    painter.end()
+    return QIcon(pixmap)
+
+
 def clamp(value, low, high):
     return max(low, min(value, high))
 
@@ -232,11 +245,13 @@ class ZoomableView(QGraphicsView):
 
 class CropItem(QGraphicsRectItem):
     """
-    A rectangle that can be moved by dragging its inside and resized by
-    dragging its edges or corners. It always stays within `bounds`.
+    A rectangle that can be resized by dragging its edges or corners, and moved
+    by dragging its inside. While zoomed in, dragging the inside pans the page
+    instead. It always stays within `bounds`.
     """
 
     HANDLE_PX = 8  # grab distance from an edge, in screen pixels
+    HANDLE_SIZE_PX = 9  # the drawn squares
     MIN_SIZE = 20  # in scene (image) pixels
 
     def __init__(self, rect: QRectF, bounds: QRectF, on_change):
@@ -251,10 +266,6 @@ class CropItem(QGraphicsRectItem):
         self.setPen(pen)
         self.setAcceptHoverEvents(True)
         self.setZValue(10)
-        self.setToolTip(
-            "Drag inside to move, drag an edge or corner to resize.\n"
-            "Everything outside the rectangle is ignored by the OCR."
-        )
 
     def refresh_margin(self):
         views = self.scene().views() if self.scene() else []
@@ -270,6 +281,24 @@ class CropItem(QGraphicsRectItem):
         path = QPainterPath()
         path.addRect(self.boundingRect())
         return path
+
+    def paint(self, painter, option, widget=None):
+        super().paint(painter, option, widget)
+        size = self._margin * self.HANDLE_SIZE_PX / self.HANDLE_PX
+        r = self.rect()
+        for x in (r.left(), r.center().x(), r.right()):
+            for y in (r.top(), r.center().y(), r.bottom()):
+                if QPointF(x, y) != r.center():
+                    painter.fillRect(
+                        QRectF(x - size / 2, y - size / 2, size, size), COLOR_CROP
+                    )
+
+    def _can_pan(self):
+        return any(
+            bar.maximum() > bar.minimum()
+            for view in self.scene().views()
+            for bar in (view.horizontalScrollBar(), view.verticalScrollBar())
+        )
 
     def _edges(self, pos):
         r, m = self.rect(), self._margin
@@ -290,16 +319,29 @@ class CropItem(QGraphicsRectItem):
             cursor = Qt.SizeHorCursor
         elif top or bottom:
             cursor = Qt.SizeVerCursor
-        else:
+        elif self._can_pan():
+            cursor = Qt.OpenHandCursor
+        elif self.rect() != self.bounds:
             cursor = Qt.SizeAllCursor
+        else:
+            cursor = Qt.ArrowCursor  # the whole page, nowhere to move
         self.setCursor(cursor)
+        self.setToolTip(
+            "Everything outside this box is ignored by the OCR."
+            if left or top or right or bottom
+            else ""
+        )
         super().hoverMoveEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
             event.ignore()
             return
-        self._drag = (self._edges(event.pos()), event.scenePos(), QRectF(self.rect()))
+        edges = self._edges(event.pos())
+        if not any(edges) and self._can_pan():
+            event.ignore()  # the view pans
+            return
+        self._drag = (edges, event.scenePos(), QRectF(self.rect()))
         event.accept()
 
     def mouseMoveEvent(self, event):
@@ -380,8 +422,7 @@ class DetectionViewer(QWidget):
         self.results_crop = None
 
         # Crop, as fractions of the page: (left, top, right, bottom)
-        self.crop_enabled = False
-        self.crop_fractions = DEFAULT_CROP
+        self.crop_fractions = FULL_PAGE
         self.crop_item = None
         self.crop_shade = None
 
@@ -426,47 +467,58 @@ class DetectionViewer(QWidget):
             "Preprocessed: the page after crop/masks/deskew/despeckle/close.\n"
             "Text removed: what the neume detector actually sees."
         )
-        self.cmbBackground.currentIndexChanged.connect(lambda *_: self.render_page())
+        self.cmbBackground.currentIndexChanged.connect(self._on_regions_toggled)
 
-        self.chkBoxes = QCheckBox("Boxes")
-        self.chkCircles = QCheckBox("Circles")
+        self.chkBoxes = QCheckBox("Show boxes")
+        self.chkBoxes.setToolTip(
+            "Boxes around the neumes, and in red around what text removal took\n"
+            "out before recognition. Hover a red box to see which rule did it.\n"
+            'The red boxes are hidden while "Text removed" is shown.'
+        )
         self.chkLabels = QCheckBox("Labels")
         self.chkLines = QCheckBox("Baselines")
         self.chkUnclassified = QCheckBox("Unclassified")
         self.chkUnclassified.setToolTip(
             "Contours that were too small or too large to send to the model"
         )
-        self.chkRemoved = QCheckBox("Removed")
-        self.chkRemoved.setToolTip(
-            "Regions masked out by text removal before recognition (red).\n"
-            "Hover a region to see which rule removed it."
-        )
         self.checkboxes = (
             self.chkBoxes,
-            self.chkCircles,
             self.chkLabels,
             self.chkLines,
-            self.chkRemoved,
             self.chkUnclassified,
         )
-        for chk in (self.chkBoxes, self.chkLabels, self.chkLines, self.chkRemoved):
+        for chk in (self.chkBoxes, self.chkLabels, self.chkLines):
             chk.setChecked(True)
-        for chk in self.checkboxes:
+        for chk in (self.chkLabels, self.chkLines, self.chkUnclassified):
             chk.toggled.connect(lambda *_: self.render_page())
+        self.chkBoxes.toggled.connect(self._on_regions_toggled)
 
         self.lblBrush = QLabel("Mask brush:")
-        self.cmbBrush = QComboBox()
-        self.cmbBrush.addItems(["Off (pan)", "Faint strokes", "Ignore", "Erase"])
-        self.cmbBrush.setToolTip(
-            "Paint on the page with the left mouse button.\n"
-            "Faint strokes (blue): also threshold locally here, so thin or\n"
-            "  faint strokes are kept. Use it on glyphs that break apart.\n"
-            "Ignore (grey): erase this area before OCR (stains, artifacts).\n"
-            "Erase: remove the mask. The right mouse button always erases.\n"
-            "On the preprocessed page, each stroke reprocesses the page.\n"
-            "Choose Off to pan and to move the crop rectangle again."
+        self.btnFaint = self._make_brush_button(
+            "Faint strokes",
+            "Paint over thin or faint strokes, and glyphs that break apart,\n"
+            "to keep them: the area is also thresholded locally.",
+            COLOR_MASK_FAINT,
         )
-        self.cmbBrush.currentIndexChanged.connect(self._on_brush_changed)
+        self.btnIgnore = self._make_brush_button(
+            "Ignore",
+            "Paint over stains and artifacts to erase them before OCR.",
+            COLOR_MASK_IGNORE,
+        )
+        self.btnErase = self._make_brush_button(
+            "Erase",
+            "Remove what you painted. With the other brushes, the right\n"
+            "mouse button does the same.",
+        )
+        self.brush_values = {
+            self.btnFaint: MASK_FAINT,
+            self.btnIgnore: MASK_IGNORE,
+            self.btnErase: MASK_NONE,
+        }
+        for button in self.brush_values:
+            button.toggled.connect(self._on_brush_changed)
+            button.clicked.connect(self._release_other_brushes)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self.put_brush_away)
         self.spnBrush = QSpinBox()
         self.spnBrush.setRange(4, 400)
         self.spnBrush.setValue(40)
@@ -476,7 +528,9 @@ class DetectionViewer(QWidget):
         self.btnUndoMask = QPushButton("Undo")
         self.btnUndoMask.setToolTip("Undo the last brush stroke (Ctrl+Z)")
         self.btnUndoMask.clicked.connect(self.undo_mask)
-        QShortcut(QKeySequence.Undo, self, activated=self.undo_mask)
+        self.undo_shortcut = QShortcut(
+            QKeySequence.Undo, self, activated=self.undo_mask
+        )
         self.btnClearMask = QPushButton("Clear Page")
         self.btnClearMask.setToolTip("Remove the mask from this page")
         self.btnClearMask.clicked.connect(self.clear_page_mask)
@@ -501,7 +555,8 @@ class DetectionViewer(QWidget):
         maskbar = QHBoxLayout(self.maskbar)
         maskbar.setContentsMargins(0, 0, 0, 0)
         maskbar.addWidget(self.lblBrush)
-        maskbar.addWidget(self.cmbBrush)
+        for button in self.brush_values:
+            maskbar.addWidget(button)
         maskbar.addWidget(self.spnBrush)
         maskbar.addWidget(self.btnUndoMask)
         maskbar.addWidget(self.btnClearMask)
@@ -527,6 +582,17 @@ class DetectionViewer(QWidget):
 
         self.clear()
 
+    @staticmethod
+    def _make_brush_button(text, tooltip, color=None) -> QPushButton:
+        button = QPushButton(text)
+        button.setCheckable(True)
+        button.setToolTip(
+            f"{tooltip}\n\nClick again, or press Esc, to put the brush away."
+        )
+        if color is not None:
+            button.setIcon(color_icon(color))
+        return button
+
     # ---- public API ----------------------------------------------------
 
     def clear(self, message="Select an input file to preview it here."):
@@ -547,8 +613,9 @@ class DetectionViewer(QWidget):
         """
         Loads new input. `loader(index)` must return a greyscale image (dark
         ink on a light background) for the page at `index`. Any previous
-        masks and results are discarded.
+        crop, masks and results are discarded.
         """
+        self.crop_fractions = FULL_PAGE
         self.source_titles = titles
         self.source_loader = loader
         self._source_cache = (None, None)
@@ -562,17 +629,18 @@ class DetectionViewer(QWidget):
         }
         self.set_view(VIEW_INPUT)
 
-    def show_pages(self, pages: list[PageAnalysis], mode, crop=None):
+    def show_pages(self, pages: list[PageAnalysis], mode, crop=None, stay=False):
         """
         Shows preprocessed pages (VIEW_PREPROCESSED) or recognized ones
-        (VIEW_RESULTS). `crop` is the crop the pages were made with.
+        (VIEW_RESULTS). `crop` is the crop the pages were made with. `stay`
+        keeps the page and zoom of the other of these two views.
         """
         same_pages = [id(p) for p in pages] == [id(p) for p in self.pages]
         self.pages = list(pages)
         self.results_crop = crop
         if not same_pages:
             self._set_selection(None)
-        self.set_view(mode)
+        self.set_view(mode, stay)
 
     def replace_pages(self, source_index: int, new_pages: list[PageAnalysis]):
         """
@@ -591,7 +659,9 @@ class DetectionViewer(QWidget):
         if self.view_mode in (VIEW_PREPROCESSED, VIEW_RESULTS):
             self.render_page()
 
-    def set_view(self, mode):
+    def set_view(self, mode, stay=False):
+        if stay:
+            self._page_index[mode] = max(self.cmbPage.currentIndex(), 0)
         self.view_mode = mode
         self.lblView.setText(VIEW_NAMES.get(mode, ""))
 
@@ -603,7 +673,7 @@ class DetectionViewer(QWidget):
         if mode != VIEW_RESULTS:
             self._set_selection(None)
         self._update_controls()
-        self.render_page(fit=True)
+        self.render_page(fit=not stay)
 
     def set_min_confidence(self, min_confidence: float):
         """
@@ -622,14 +692,12 @@ class DetectionViewer(QWidget):
         if self.view_mode == VIEW_INPUT and 0 <= index < self.cmbPage.count():
             self.cmbPage.setCurrentIndex(index)
 
-    def set_crop_enabled(self, enabled: bool):
-        self.crop_enabled = enabled
-        if self.view_mode == VIEW_INPUT:
-            self.render_page()
-
     def crop(self):
-        """The crop as fractions (left, top, right, bottom), or None if off."""
-        return self.crop_fractions if self.crop_enabled else None
+        """
+        The crop as fractions (left, top, right, bottom), or None if the box is
+        around the whole page.
+        """
+        return None if self.crop_fractions == FULL_PAGE else self.crop_fractions
 
     def page_masks(self) -> dict:
         """
@@ -813,7 +881,7 @@ class DetectionViewer(QWidget):
             r = m.bounding_rect
             if contains((r.x, r.y, r.w, r.h)):
                 candidates.append((r.w * r.h, Selection(page, match=m)))
-        if self.chkRemoved.isChecked():
+        if self._regions_shown():
             for rect, reasons in self.group_removed_regions(page).items():
                 if contains(rect):
                     candidates.append(
@@ -832,6 +900,22 @@ class DetectionViewer(QWidget):
         self.selection = sel
         self.render_page()
         self._notify_selection()
+
+    def _regions_shown(self) -> bool:
+        """Whether what text removal took out has boxes, and can be clicked."""
+        return (
+            self.chkBoxes.isChecked()
+            and self.cmbBackground.currentIndex() != BACKGROUND_TEXT_REMOVED
+        )
+
+    def _on_regions_toggled(self, *_):
+        if (
+            self.selection is not None
+            and self.selection.is_region
+            and not self._regions_shown()
+        ):
+            self._set_selection(None)
+        self.render_page()
 
     # ---- page and control state ----------------------------------------
 
@@ -858,18 +942,15 @@ class DetectionViewer(QWidget):
         results = mode == VIEW_RESULTS
         self.cmbPage.setEnabled(self.cmbPage.count() > 0)
         self.cmbBackground.setEnabled(processed)
-        for chk in (self.chkLines, self.chkRemoved):
+        for chk in (self.chkBoxes, self.chkLines):
             chk.setEnabled(processed)
-        for chk in (
-            self.chkBoxes,
-            self.chkCircles,
-            self.chkLabels,
-            self.chkUnclassified,
-        ):
+        for chk in (self.chkLabels, self.chkUnclassified):
             chk.setEnabled(results)
         self.lblLegend.setVisible(processed)
         self.btnFit.setEnabled(mode is not None)
-        self.maskbar.setVisible(mode in (VIEW_INPUT, VIEW_PREPROCESSED))
+        self.maskbar.setVisible(mode is not None)
+        # On the results, Ctrl+Z would look like it undoes a correction
+        self.undo_shortcut.setEnabled(not results)
         self._on_brush_changed()
 
     # ---- rendering -----------------------------------------------------
@@ -931,16 +1012,13 @@ class DetectionViewer(QWidget):
         # Masks map onto the preview by scaling (they may be at OCR size)
         self._setup_mask(index, image.shape[:2], scene_from_source=None)
 
-        if self.crop_enabled:
-            self._add_crop_item(bounds)
-        else:
-            self.lblStatus.setText("Original input. Press Next to preprocess it.")
+        self._add_crop_item(bounds)
         self._update_mask_info()
 
     def _draw_page_background(self, page: PageAnalysis):
         background = (
             page.image_with_text_removed
-            if self.cmbBackground.currentIndex() == 1
+            if self.cmbBackground.currentIndex() == BACKGROUND_TEXT_REMOVED
             and page.image_with_text_removed is not None
             else page.preprocessed_image
         )
@@ -957,13 +1035,10 @@ class DetectionViewer(QWidget):
             self.draw_lines(page, pixmap.width())
 
         removed = self.group_removed_regions(page)
-        if self.chkRemoved.isChecked():
+        if self._regions_shown():
             self.draw_removed(removed)
 
-        if page.transform is not None and page.source_shape is not None:
-            self._setup_mask(
-                page.source_index, page.source_shape, scene_from_source=page.transform
-            )
+        self._setup_page_mask(page)
 
         self.lblLegend.setText(
             f'<span style="color:{COLOR_MASK_FAINT.name()}">■</span> faint strokes '
@@ -998,7 +1073,7 @@ class DetectionViewer(QWidget):
             self.draw_lines(page, pixmap.width())
 
         removed = self.group_removed_regions(page)
-        if self.chkRemoved.isChecked():
+        if self._regions_shown():
             self.draw_removed(removed)
 
         shown = 0
@@ -1015,6 +1090,8 @@ class DetectionViewer(QWidget):
         if self.selection is not None and self.selection.page is page:
             self.draw_selection(self.selection)
 
+        self._setup_page_mask(page)
+
         self.lblLegend.setText(
             f'<span style="color:{COLOR_HIGH.name()}">■</span> kept '
             f"≥{max(HIGH_CONFIDENCE, self.min_confidence):.0%} "
@@ -1028,14 +1105,20 @@ class DetectionViewer(QWidget):
             f'<span style="color:{COLOR_TEXTLINE.name()}">—</span> text line'
         )
         self.lblStatus.setText(
-            f"{shown} classified, {ignored} ignored (≤{self.min_confidence:.0%}), "
-            f"{len(removed)} regions removed. Click a box to edit it."
+            f"{shown} classified, {ignored} ignored, {len(removed)} removed."
         )
+        self._update_mask_info()
 
     def _match_visible(self, m: ContourMatch) -> bool:
         return m.label is not None or m.user_ignored or self.chkUnclassified.isChecked()
 
     # ---- mask brush ----------------------------------------------------
+
+    def _setup_page_mask(self, page: PageAnalysis):
+        if page.transform is not None and page.source_shape is not None:
+            self._setup_mask(
+                page.source_index, page.source_shape, scene_from_source=page.transform
+            )
 
     def _setup_mask(self, index, source_shape, scene_from_source):
         """
@@ -1062,7 +1145,9 @@ class DetectionViewer(QWidget):
             fit = np.diag([source_shape[1] / shape[1], source_shape[0] / shape[0], 1.0])
             self._mask_map = scene_from_source @ fit
 
-        self._refresh_mask_item()
+        # On the results, the masks are only in the way until a brush is taken
+        if self.view_mode != VIEW_RESULTS or self._brush() is not None:
+            self._refresh_mask_item()
 
         self.brush_cursor = QGraphicsEllipseItem()
         pen = QPen(QColor(255, 255, 255), 1.5)
@@ -1092,15 +1177,22 @@ class DetectionViewer(QWidget):
         self.mask_item = MaskItem(mask_to_qimage(overlay))
         self.scene.addItem(self.mask_item)
 
-    def _brush_value(self):
-        return BRUSH_TOOLS.get(self.cmbBrush.currentIndex())
+    def _brush(self) -> QPushButton | None:
+        """The button of the brush in use."""
+        return next((b for b in self.brush_values if b.isChecked()), None)
+
+    def _release_other_brushes(self):
+        # Not a QButtonGroup: there, the pressed button can't be released
+        for button in self.brush_values:
+            if button is not self.sender():
+                button.setChecked(False)
+
+    def put_brush_away(self):
+        if self._brush() is not None and self._stroke is None:
+            self._brush().setChecked(False)
 
     def _brush_active(self):
-        return (
-            self.view_mode in (VIEW_INPUT, VIEW_PREPROCESSED)
-            and self.mask_item is not None
-            and self.cmbBrush.currentIndex() != BRUSH_OFF
-        )
+        return self.mask_item is not None and self._brush() is not None
 
     def _brush_radius(self):
         """Brush radius in scene (image) pixels."""
@@ -1108,10 +1200,7 @@ class DetectionViewer(QWidget):
         return self.spnBrush.value() / 2 / scale
 
     def _on_brush_changed(self, *_):
-        painting = self.cmbBrush.currentIndex() != BRUSH_OFF and self.view_mode in (
-            VIEW_INPUT,
-            VIEW_PREPROCESSED,
-        )
+        painting = self._brush() is not None and self.view_mode is not None
         self.view.setDragMode(
             QGraphicsView.NoDrag if painting else QGraphicsView.ScrollHandDrag
         )
@@ -1120,6 +1209,12 @@ class DetectionViewer(QWidget):
         )
         if self.brush_cursor is not None and not painting:
             self.brush_cursor.setVisible(False)
+        if self.view_mode == VIEW_RESULTS:
+            if painting and self.mask_item is None:
+                self._refresh_mask_item()
+            elif not painting and self.mask_item is not None:
+                self.scene.removeItem(self.mask_item)
+                self.mask_item = None
         self._update_mask_info()
 
     def _update_brush_cursor(self, pos: QPointF | None = None):
@@ -1131,10 +1226,9 @@ class DetectionViewer(QWidget):
         self.brush_cursor.setRect(QRectF(pos.x() - r, pos.y() - r, 2 * r, 2 * r))
 
     def _on_view_mouse(self, kind, pos, button):
-        if self.view_mode == VIEW_RESULTS:
-            return self._on_results_mouse(kind, pos, button)
-
         if not self._brush_active():
+            if self.view_mode == VIEW_RESULTS:
+                return self._on_results_mouse(kind, pos, button)
             return False
 
         if kind == "leave":
@@ -1145,7 +1239,11 @@ class DetectionViewer(QWidget):
         self._update_brush_cursor(pos)
 
         if kind == "press" and button in (Qt.LeftButton, Qt.RightButton):
-            value = MASK_NONE if button == Qt.RightButton else self._brush_value()
+            value = (
+                MASK_NONE
+                if button == Qt.RightButton
+                else self.brush_values[self._brush()]
+            )
             index = self._mask_index
             previous = self.masks.get(index)
             self._undo.append((index, None if previous is None else previous.copy()))
@@ -1220,7 +1318,7 @@ class DetectionViewer(QWidget):
         self.btnClearMask.setEnabled(
             self._mask_index is not None and self._mask_index in masked
         )
-        self.spnBrush.setEnabled(self.cmbBrush.currentIndex() != BRUSH_OFF)
+        self.spnBrush.setEnabled(self._brush() is not None)
 
     # ---- crop ----------------------------------------------------------
 
@@ -1238,7 +1336,7 @@ class DetectionViewer(QWidget):
 
         self.crop_item = CropItem(rect, bounds, self._on_crop_changed)
         self.scene.addItem(self.crop_item)
-        self._on_crop_changed(rect)
+        self._show_crop(rect)
 
     def _on_crop_changed(self, rect: QRectF):
         bounds = self.crop_item.bounds
@@ -1249,14 +1347,21 @@ class DetectionViewer(QWidget):
             rect.right() / w,
             rect.bottom() / h,
         )
+        self._show_crop(rect)
 
+    def _show_crop(self, rect: QRectF):
         # Shade everything outside the crop
         path = QPainterPath()
         path.setFillRule(Qt.OddEvenFill)
-        path.addRect(bounds)
+        path.addRect(self.crop_item.bounds)
         path.addRect(rect)
         self.crop_shade.setPath(path)
 
+        if self.crop() is None:
+            self.lblStatus.setText(
+                "Whole page. Drag the orange edges to crop, then press Next."
+            )
+            return
         left, top, right, bottom = self.crop_fractions
         self.lblStatus.setText(
             f"Crop: {left:.0%}–{right:.0%} across, {top:.0%}–{bottom:.0%} down "
@@ -1352,13 +1457,6 @@ class DetectionViewer(QWidget):
 
         if self.chkBoxes.isChecked():
             item = self.scene.addRect(QRectF(r.x, r.y, r.w, r.h), pen)
-            item.setToolTip(tooltip)
-
-        if self.chkCircles.isChecked() and m.bounding_circle is not None:
-            c = m.bounding_circle
-            item = self.scene.addEllipse(
-                QRectF(c.x - c.r, c.y - c.r, 2 * c.r, 2 * c.r), pen
-            )
             item.setToolTip(tooltip)
 
         if self.chkLabels.isChecked() and (m.label is not None or m.user_ignored):

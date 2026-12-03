@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 import autofill
+import page_edits
 from analysis_models import Analysis
 from corrections_memory import CorrectionsMemory, create_missing_files
 from detection_viewer import (
@@ -65,11 +66,12 @@ STEP_TITLES = {
 }
 
 STEP_HINTS = {
-    STEP_INPUT: "Select a file and pages. Set a crop or paint masks if needed, "
-    "then press Next.",
+    STEP_INPUT: "Select a file and pages. Drag the crop box or paint masks if "
+    "needed, then press Next.",
     STEP_PREPROCESSED: "Check the black-and-white page. Paint masks to fix it: "
     "each stroke reprocesses the page. Then press Run OCR.",
-    STEP_RESULTS: "Click a box or red region to check or correct it, " "then Save.",
+    STEP_RESULTS: "Click a box or red region to check or correct it, then Save. "
+    "Painting a mask goes back to step 2.",
 }
 
 
@@ -307,14 +309,6 @@ class MyWidget(QWidget):
         self.layoutDespeckle.addWidget(self.lblDespeckle)
         self.layoutDespeckle.addWidget(self.cmbDespeckle)
 
-        self.chkCrop = QCheckBox("Crop", self)
-        self.chkCrop.setToolTip(
-            "Ignore everything outside a rectangle, e.g. scan edges or margins.\n"
-            "Drag the orange rectangle on the preview to set it.\n"
-            "The same crop applies to every page."
-        )
-        self.chkCrop.toggled.connect(lambda on: self.viewer.set_crop_enabled(on))
-
         default_interpretation = InterpretationOptions()
 
         self.layoutMinConfidence = QHBoxLayout()
@@ -428,7 +422,6 @@ class MyWidget(QWidget):
         self.controlsLayout.addLayout(self.layoutSelectInput)
         self.controlsLayout.addLayout(self.layoutPages)
         self.controlsLayout.addWidget(self.chkTwoPageSpread)
-        self.controlsLayout.addWidget(self.chkCrop)
         self.controlsLayout.addLayout(self.layoutDeskew)
         self.controlsLayout.addLayout(self.layoutDespeckle)
         self.controlsLayout.addLayout(self.layoutClose)
@@ -570,7 +563,6 @@ class MyWidget(QWidget):
         self.btnSelectInput.setEnabled(in_input)
         self.txtPages.setEnabled(in_input and self.infile_path.endswith(".pdf"))
         self.chkTwoPageSpread.setEnabled(in_input)
-        self.chkCrop.setEnabled(in_input)
         tuning = step in (STEP_INPUT, STEP_PREPROCESSED)
         for w in (
             self.chkDeskew,
@@ -622,12 +614,11 @@ class MyWidget(QWidget):
             return None
 
     def input_key(self, indices):
-        crop = self.viewer.crop() if self.chkCrop.isChecked() else None
         return (
             self.infile_path,
             tuple(indices),
             self.chkTwoPageSpread.isChecked(),
-            crop,
+            self.viewer.crop(),
         )
 
     def next(self):
@@ -714,6 +705,8 @@ class MyWidget(QWidget):
         worker.start()
 
     def on_preprocess_finished(self, worker, key, options, live):
+        if worker is not self.worker:
+            return  # QThread emits `finished` too, after run() did
         self.sources = worker.sources
         self.worker = None
 
@@ -721,6 +714,8 @@ class MyWidget(QWidget):
             # Swap in the reprocessed pages, keeping the others (and their
             # recognition results and edits)
             for index, new_pages in worker.pages.items():
+                old_pages = [p for p in self.pages if p.source_index == index]
+                page_edits.carry_over(old_pages, new_pages)
                 if any(p.source_index == index for p in self.pages):
                     self.viewer.replace_pages(index, new_pages)
                     self.pages = list(self.viewer.pages)
@@ -765,10 +760,13 @@ class MyWidget(QWidget):
         )
 
     def on_masks_changed(self, index, view_mode):
-        if view_mode == VIEW_PREPROCESSED:
-            self.request_reprocess([index])
-        else:
+        if view_mode == VIEW_INPUT:
             self.dirty_sources.add(index)
+            return
+        if view_mode == VIEW_RESULTS:
+            # The page has to be recognized again
+            self.show_step(STEP_PREPROCESSED, stay=True)
+        self.request_reprocess([index])
 
     def on_preprocess_option_changed(self, *_):
         if self.step == STEP_PREPROCESSED and self.pages:
@@ -795,6 +793,8 @@ class MyWidget(QWidget):
         worker.start()
 
     def on_recognize_finished(self, worker):
+        if worker is not self.worker:
+            return  # QThread emits `finished` too, after run() did
         self.worker = None
         self.model = worker.model
         self.metadata = worker.metadata
@@ -805,6 +805,15 @@ class MyWidget(QWidget):
             image, self.model, self.metadata.classes
         )
         self.itemPanel.set_classes(self.metadata.classes)
+        for page in worker.pages:
+            page_edits.apply_carried(page, self.viewer.predict)
+
+        if self.pending_reprocess:
+            # A mask was painted in the meantime
+            pending, self.pending_reprocess = self.pending_reprocess, set()
+            self.request_reprocess(pending)
+            return
+
         self.show_step(STEP_RESULTS)
         self.refresh_autofill()
 
@@ -890,12 +899,14 @@ class MyWidget(QWidget):
             self.memory = None
             self.display_error(f"The corrections memory can't be read:\n{e}")
 
-    def show_step(self, step):
+    def show_step(self, step, stay=False):
         self.step = step
         for i, page in enumerate(self.pages):
             page.id = i
         if step == STEP_PREPROCESSED:
-            self.viewer.show_pages(self.pages, VIEW_PREPROCESSED, self.pages_crop())
+            self.viewer.show_pages(
+                self.pages, VIEW_PREPROCESSED, self.pages_crop(), stay
+            )
         elif step == STEP_RESULTS:
             self.viewer.show_pages(self.pages, VIEW_RESULTS, self.pages_crop())
         self.update_step_ui()

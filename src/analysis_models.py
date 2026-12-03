@@ -49,6 +49,9 @@ class PageAnalysis:
         # matches that autofill removed as lyric text. Not serialized.
         self.embedding_version = None
         self.filled_lyrics = []
+        # Corrections made before the page was reprocessed, to be made again
+        # once it is recognized (see page_edits.carry_over). Not serialized.
+        self.carried_edits = []
         self.original_page_num = None
         self.page_area = None
         self.interpreted_groups = []
