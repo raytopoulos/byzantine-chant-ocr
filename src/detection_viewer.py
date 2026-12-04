@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
 
 import page_edits
 from analysis_models import ContourMatch, PageAnalysis
+from lyrics import describe
 from page_mask import MASK_FAINT, MASK_IGNORE, MASK_NONE
 
 HIGH_CONFIDENCE = 0.9
@@ -1437,7 +1438,7 @@ class DetectionViewer(QWidget):
             tooltip = "Removed: " + ", ".join(reasons)
             reading = (lyrics or {}).get((x, y, w, h))
             if reading is not None:
-                tooltip += f"\nText: {reading.text} ({reading.confidence:.1%})"
+                tooltip += f"\nText: {describe(reading)}"
             item.setToolTip(tooltip)
 
     def draw_selection(self, sel: Selection):

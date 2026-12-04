@@ -26,6 +26,7 @@ from detection_viewer import (
     DetectionViewer,
     Selection,
 )
+from lyrics import describe
 from neanes_labels import extra_labels, is_used_in_notes
 
 COLOR_SUGGESTION = QColor(220, 40, 40)
@@ -192,8 +193,7 @@ class ItemPanel(QGroupBox):
             )
             reading = sel.page.lyrics.get(tuple(sel.rect))
             if reading is not None:
-                what += f"<br>Text: <b>{escape(reading.text)}</b>"
-                what += f" {reading.confidence:.0%}"
+                what += f"<br>Text: {escape(describe(reading))}"
             self.lblWhat.setText(what)
             prediction = sel.prediction
             current = CHOICE_LYRIC

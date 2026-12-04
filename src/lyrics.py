@@ -4,6 +4,7 @@ took out of a page. Each region is the box of one letter, or of an accent.
 
 Tesseract reads letters much better among their neighbours than alone, so it
 gets a syllable at a time, and its letters are then matched with the boxes.
+The large initials (archigrammata) are read on their own, in Greek and English.
 
 The result is kept in lyrics.json in the app's data folder, by page:
 
@@ -28,6 +29,8 @@ from corrections_memory import (
     rect_on_raw_page,
 )
 from embeddings import write_atomically
+from page_edits import REASON_USER
+from tesseract import Initial
 from text_removal import REASON_MELISMA
 
 SCHEMA_VERSION = 1
@@ -35,10 +38,15 @@ FILE_NAME = "lyrics.json"
 
 # All in text heights
 MIN_LETTER_HEIGHT = 0.5  # anything lower is an accent or punctuation
-MAX_LETTER_HEIGHT = 3.5  # initials are taller than the text
+MAX_LETTER_HEIGHT = 2.5  # anything higher is an initial, or not text at all
 MAX_LETTER_WIDTH = 6  # letters may touch
 MAX_LETTER_GAP = 1.0  # between the letters of a syllable
 MAX_ACCENT_DISTANCE = 0.6  # from its letter
+
+MAX_INITIAL_HEIGHT = 15
+MIN_INITIAL_WIDTH = 1.0
+MAX_INITIAL_WIDTH = 2.0  # in heights of the initial
+MAX_INITIAL_GAP = 3.0  # to the neumes or lyrics on its right
 
 MARGIN = 10  # white pixels around a syllable
 
@@ -57,6 +65,7 @@ COST_OFF = 0.15
 class Reading(NamedTuple):
     text: str
     confidence: float  # of the least certain letter
+    initial: Initial | None = None  # more about it, if it is one
 
 
 # ---- reading ---------------------------------------------------------------
@@ -65,13 +74,16 @@ class Reading(NamedTuple):
 def update(page) -> list[tuple]:
     """
     Sets `page.lyrics` (box -> Reading) from what has been read so far. Returns
-    the syllables, each a tuple of boxes, that still have to be read.
+    the syllables, each a tuple of boxes, that still have to be read. An initial
+    is a syllable of one box.
     """
     regions = {
         tuple(r) for r, reason in page.removed_regions if reason != REASON_MELISMA
     }
     if page.lyric_syllables is None or page.lyric_syllables[0] != regions:
-        page.lyric_syllables = (regions, find_syllables(regions, page.segmentation))
+        syllables = find_syllables(regions, page.segmentation)
+        syllables += [(rect,) for rect in find_initials(page, regions)]
+        page.lyric_syllables = (regions, syllables)
 
     page.lyrics = {}
     missing = []
@@ -123,6 +135,74 @@ def find_syllables(regions, segmentation) -> list[tuple]:
             with_accents[nearest].append(accent)
 
     return [tuple(sorted(s)) for s in with_accents]
+
+
+def is_initial_shaped(rect, height) -> bool:
+    _, _, w, h = rect
+    return (
+        MAX_LETTER_HEIGHT * height < h <= MAX_INITIAL_HEIGHT * height
+        and MIN_INITIAL_WIDTH * height <= w <= MAX_INITIAL_WIDTH * h
+    )
+
+
+def find_initials(page, regions) -> list[tuple]:
+    """
+    The large letters among the regions. Scan edges and binding holes can have
+    the same size, but they don't stand right before a line. What the user
+    marked as text is believed to be an initial anywhere.
+    """
+    height = page.segmentation.avg_text_height if page.segmentation else None
+    if not height:
+        return []
+
+    marked = {tuple(r) for r, reason in page.removed_regions if reason == REASON_USER}
+    others = regions | {
+        (r.x, r.y, r.w, r.h) for r in (m.bounding_rect for m in page.matches)
+    }
+    others = [r for r in others if r[3] >= MIN_LETTER_HEIGHT * height / 2]
+
+    def stands_before_a_line(rect):
+        x, y, w, h = rect
+        return any(
+            0 <= o[0] - (x + w) + height / 2 <= MAX_INITIAL_GAP * height
+            and y <= o[1] + o[3] / 2 <= y + h
+            and o[3] < h / 2
+            for o in others
+        )
+
+    return sorted(
+        rect
+        for rect in regions
+        if is_initial_shaped(rect, height)
+        and (rect in marked or stands_before_a_line(rect))
+    )
+
+
+def read(syllables, reader) -> list[dict]:
+    """
+    Reads syllables, given as (page, boxes), with a tesseract.Tesseract. Returns
+    the Readings of each by box, to be kept in `page.lyric_readings`.
+    """
+    initial = [
+        is_initial_shaped(boxes[0], page.segmentation.avg_text_height)
+        for page, boxes in syllables
+    ]
+    images = [syllable_image(page, boxes) for page, boxes in syllables]
+    words = iter(reader.read_words([i for i, big in zip(images, initial) if not big]))
+    initials = iter(reader.read_initials([i for i, big in zip(images, initial) if big]))
+
+    results = []
+    for (page, boxes), big in zip(syllables, initial):
+        if not big:
+            results.append(match_letters(page, boxes, next(words)))
+            continue
+        letter = next(initials)
+        results.append(
+            {}
+            if letter is None
+            else {boxes[0]: Reading(letter.text, letter.confidence, letter)}
+        )
+    return results
 
 
 def same_line(a, b) -> bool:
@@ -289,12 +369,7 @@ def save(root, pages, sources, source_path, reader) -> int:
             "tesseract": {"version": reader.version, "languages": reader.languages},
             "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "letters": [
-                {
-                    "text": reading.text,
-                    "confidence": round(reading.confidence, 4),
-                    "raw_box": box_dict(rect_on_raw_page(page, rect, raw_image.shape)),
-                    "preprocessed_box": box_dict([int(v) for v in rect]),
-                }
+                letter_entry(page, rect, reading, raw_image.shape)
                 for rect, reading in in_reading_order(page)
             ],
         }
@@ -303,6 +378,39 @@ def save(root, pages, sources, source_path, reader) -> int:
 
     write_atomically(root / FILE_NAME, encode(list(entries.values())))
     return count
+
+
+def letter_entry(page, rect, reading, raw_shape) -> dict:
+    entry = {
+        "text": reading.text,
+        "confidence": round(reading.confidence, 4),
+        "raw_box": box_dict(rect_on_raw_page(page, rect, raw_shape)),
+        "preprocessed_box": box_dict([int(v) for v in rect]),
+    }
+    if reading.initial is not None:
+        entry["initial"] = {
+            name: vote and {"text": vote[0], "confidence": round(vote[1], 4)}
+            for name, vote in (
+                ("greek", reading.initial.greek),
+                ("english", reading.initial.english),
+            )
+        }
+    return entry
+
+
+def describe(reading) -> str:
+    text = f"{reading.text} {reading.confidence:.0%}"
+    if reading.initial is not None:
+        votes = [
+            f"{name}: {vote[0]} {vote[1]:.0%}"
+            for name, vote in (
+                ("Greek", reading.initial.greek),
+                ("English", reading.initial.english),
+            )
+            if vote is not None
+        ]
+        text += f" (initial; {', '.join(votes)})"
+    return text
 
 
 def in_reading_order(page) -> list[tuple]:

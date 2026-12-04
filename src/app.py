@@ -206,13 +206,11 @@ class LyricsThread(QThread):
         super().__init__()
         self.syllables = syllables
         self.reader = reader
-        self.words = []
+        self.readings = []
 
     def run(self):
         try:
-            self.words = self.reader.read_words(
-                [lyrics.syllable_image(page, boxes) for page, boxes in self.syllables]
-            )
+            self.readings = lyrics.read(self.syllables, self.reader)
             self.finished.emit()
         except:
             self.error.emit(traceback.format_exc())
@@ -904,8 +902,8 @@ class MyWidget(QWidget):
         if worker is not self.worker:
             return  # QThread emits `finished` too, after run() did
         self.worker = None
-        for (page, boxes), word in zip(worker.syllables, worker.words):
-            page.lyric_readings[boxes] = lyrics.match_letters(page, boxes, word)
+        for (page, boxes), readings in zip(worker.syllables, worker.readings):
+            page.lyric_readings[boxes] = readings
         self.update_step_ui()
         if not self.resume_reprocess():
             self.read_lyrics()  # boxes may have changed in the meantime
