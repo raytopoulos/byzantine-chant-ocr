@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 import autofill
+import headless
 import lyrics
 import page_edits
 from analysis_models import Analysis
@@ -1205,11 +1206,8 @@ def launch_normal():
     sys.exit(app.exec())
 
 
-def launch_headless(args):
-    if args.input is None:
-        print("Please specify an input file with -i or --input.")
-        sys.exit(1)
-
+def process_input(args):
+    """Runs the OCR once, on the file given with -i."""
     if args.use_latest_model:
         model_dir = get_model_dir()
         args.model = str(model_dir / "latest" / "current_model.onnx")
@@ -1324,7 +1322,9 @@ if __name__ == "__main__":
 
     parser.add_argument(
         "--headless",
-        help="Launch the app without a window",
+        help="Launch the app without a window. With an input file, process it and "
+        "exit. Without one, answer messages on stdin and stdout until told to stop "
+        "(see docs/headless-protocol.md).",
         action="store_true",
     )
 
@@ -1449,7 +1449,9 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    if args.headless:
-        launch_headless(args)
+    if args.headless and args.input is not None:
+        process_input(args)
+    elif args.headless:
+        sys.exit(headless.run(__version__))
     else:
         launch_normal()
