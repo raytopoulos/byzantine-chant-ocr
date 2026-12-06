@@ -57,6 +57,10 @@ class Request(IntEnum):
     REQUEST_IMAGE = 0x21
     PREPROCESS = 0x30
     RECOGNIZE = 0x31
+    GROUP = 0x32
+    SET_ITEM = 0x40
+    GET_SUGGESTIONS = 0x41
+    SAVE_MEMORY = 0x51
 
 
 class Response(IntEnum):
@@ -158,6 +162,10 @@ class Session:
             Request.REQUEST_IMAGE: self.request_image,
             Request.PREPROCESS: self.preprocess,
             Request.RECOGNIZE: self.recognize,
+            Request.GROUP: self.group,
+            Request.SET_ITEM: self.set_item,
+            Request.GET_SUGGESTIONS: self.get_suggestions,
+            Request.SAVE_MEMORY: self.save_memory,
         }
 
     def open_images(self) -> ImageStore:
@@ -210,7 +218,18 @@ class Session:
 
     def shutdown(self, request):
         self.running = False
-        return {}, b""
+        return self.save_on_exit(), b""
+
+    def save_on_exit(self) -> dict:
+        """Merges the corrections of this session, which are safe anyway."""
+        if self.memory is None or not self.memory.unsaved:
+            return {}
+        try:
+            self.memory.save()
+            return {"saved": True}
+        except Exception as e:
+            print(f"The corrections were not merged: {e}", file=sys.stderr)
+            return {"saved": False, "message": str(e)}
 
     def load_image(self, request):
         """Gets one image, or the paths of many files, and returns their ids."""
@@ -349,8 +368,8 @@ class Session:
     def recognize(self, request):
         """Finds the signs on preprocessed pages, and tells what they are."""
         import autofill
-        import lyrics
         from analysis_models import PageAnalysis
+        from neanes_labels import extra_labels
         from ocr import analyse_page, recognize_page
 
         use_lyrics = read_flag(request.json, "lyrics")
@@ -375,21 +394,279 @@ class Session:
                 analyse_page(page, read_saved(images, saved["image"], saved))
                 recognize_page(page, model, metadata)
                 page.recognized = True
+                page.item_numbers = {}
+                page.read_lyrics = reader is not None
                 pages.append(page)
 
         autofill.refresh(pages, memory)
         if reader is not None:
-            syllables = [(p, boxes) for p in pages for boxes in lyrics.update(p)]
-            for (page, boxes), readings in zip(
-                syllables, lyrics.read(syllables, reader)
-            ):
-                page.lyric_readings[boxes] = readings
-            for page in pages:
-                lyrics.update(page)
+            self.read_lyrics(pages)
 
         for page in pages:
+            number_items(page)
             self.pages[page.image_id, page.page_area] = page
-        return {"pages": [describe_recognized(page) for page in pages]}, b""
+        labels = {
+            "model": sorted(metadata.classes),
+            "neanes": extra_labels(metadata.classes),
+        }
+        return {
+            "pages": [describe_recognized(page) for page in pages],
+            "labels": labels,
+        }, b""
+
+    def group(self, request):
+        """Puts the signs of recognized pages together into notes, as the
+        .byzocr file has them."""
+        from interpretation import interpret_page_analysis
+        from interpretation_options import InterpretationOptions
+
+        options = InterpretationOptions()
+        for name, attribute in (
+            ("min_confidence", "min_confidence_threshold"),
+            ("martyria_confidence", "martyria_confidence_threshold"),
+        ):
+            if name in request.json:
+                value = request.json[name]
+                if not is_number(value) or not 0 <= value <= 1:
+                    raise RequestError(
+                        "bad_request", f"{name} must be a number from 0 to 1"
+                    )
+                setattr(options, attribute, float(value))
+
+        images = self.open_images()
+        pages = []
+        for id in read_ids(request.json):
+            for saved in preprocessed_pages(images.get(id)):
+                page = self.pages.get((id, saved["page_area"]))
+                if page is None:
+                    raise RequestError(
+                        "not_recognized", f"Image {id} has not been recognized"
+                    )
+                pages.append(page)
+
+        answer = []
+        for page in pages:
+            number_items(page)
+            interpret_page_analysis(page, options)
+            answer.append(
+                {
+                    "id": page.image_id,
+                    "page_area": page.page_area,
+                    "groups": [
+                        describe_group(n, e)
+                        for n, e in enumerate(page.interpreted_groups)
+                    ],
+                }
+            )
+        return {"pages": answer}, b""
+
+    def set_item(self, request):
+        """Corrects one item, as choosing in the app's list does."""
+        import autofill
+        import page_edits
+        from corrections_memory import LYRIC
+        from neanes_labels import extra_labels
+        from ocr import classify
+
+        content = request.json
+        page, number = self.find_item(content)
+        action = content.get("action")
+        if action not in ACTIONS:
+            raise RequestError("bad_request", "action must be " + ", ".join(ACTIONS))
+        model, metadata, _ = self.load_model()
+        label = content.get("label")
+        if action == "label":
+            labels = set(metadata.classes)
+            for more in extra_labels(metadata.classes).values():
+                labels.update(more)
+            if label not in labels:
+                raise RequestError("unknown_label", f"There is no label {label!r}")
+        remember = content.get("remember", True)
+        if not is_bool(remember):
+            raise RequestError("bad_request", "remember must be true or false")
+        use_memory = read_flag(content, "autofill")
+        reader = self.load_tesseract() if read_flag(content, "lyrics") else None
+        # Before anything changes, so that an error leaves the page as it was
+        memory = self.open_memory() if remember or use_memory else None
+
+        def predict(image):
+            return classify(image, model, metadata.classes)
+
+        before = {item["item"]: item for item in describe_items(page)}
+        signs, regions = number_items(page)
+        # (match, label or "ignore", restored) for the memory
+        corrections = []
+        if number in signs:
+            match = signs[number]
+            if action == "label":
+                corrections.append((match, label, False))
+                page_edits.set_label(match, label)
+            elif action == "confirm":
+                page_edits.confirm(match)
+                if match.label is None:
+                    raise RequestError(
+                        "no_label", "The model has no label to confirm; send one"
+                    )
+                corrections.append((match, match.label, False))
+            elif action == "ignore":
+                corrections.append((match, IGNORE, False))
+                page_edits.ignore(match)
+            else:
+                corrections.append((match, LYRIC, False))
+                page_edits.mark_as_lyric(page, match)
+        elif action != "lyric":  # a removed region is lyric text already
+            rect, reasons = regions[number]
+            # Unless the user, or autofill, made it text
+            restored = not {page_edits.REASON_USER, page_edits.REASON_MEMORY} & set(
+                reasons
+            )
+            if action == "label":
+                match = page_edits.restore_region(page, rect, label, predict)
+            else:
+                guess = page_edits.predict_region(page, rect, predict)
+                match = page_edits.restore_region(
+                    page, rect, guess and guess[0], predict
+                )
+            if match is None:
+                raise RequestError(
+                    "no_label", "The model has no label for this box; send one"
+                )
+            if action == "ignore":
+                page_edits.ignore(match)
+                corrections.append((match, IGNORE, False))
+            else:
+                corrections.append((match, match.label, restored))
+        number_items(page)
+
+        answer = {"remembered": False}
+        if remember:
+            try:
+                for match, choice, restored in corrections:
+                    if choice == IGNORE:
+                        # It says nothing about what the sign is, except that an
+                        # earlier correction of it was wrong
+                        id = memory.find_correction(page, match)
+                        if id is not None:
+                            memory.remove_correction(id)
+                    else:
+                        memory.add_correction(page, match, choice, restored)
+                answer["remembered"] = bool(corrections)
+            except Exception as e:
+                answer["memory_error"] = str(e)
+
+        if use_memory:
+            autofill.refresh([page], memory)
+        if reader is not None:
+            self.read_lyrics([page])
+            page.read_lyrics = True
+        number_items(page)
+
+        answer["changed"] = [
+            {"id": page.image_id, "page_area": page.page_area, **item}
+            for item in describe_items(page)
+            if before.get(item["item"]) != item
+        ]
+        return answer, b""
+
+    def get_suggestions(self, request):
+        """The labels the corrections memory would put first in a list."""
+        import page_edits
+        from corrections_memory import LYRIC
+        from ocr import classify
+
+        content = request.json
+        page, number = self.find_item(content)
+        limit = content.get("limit", 3)
+        if not is_int(limit) or not 1 <= limit <= 50:
+            raise RequestError("bad_request", "limit must be a number from 1 to 50")
+        memory = self.open_memory()
+
+        signs, regions = number_items(page)
+        answer = {}
+        if number in signs:
+            match = signs[number]
+            rect = page_edits.rect_of(match)
+            current = (
+                IGNORE if match.user_ignored or match.label is None else match.label
+            )
+        else:
+            rect, current = regions[number][0], LYRIC
+            model, metadata, _ = self.load_model()
+            guess = page_edits.predict_region(
+                page, rect, lambda image: classify(image, model, metadata.classes)
+            )
+            answer["predicted"] = guess and {
+                "label": guess[0],
+                "confidence": round(float(guess[1]), 4),
+            }
+        answer["current"] = current
+        answer["suggestions"] = [
+            {
+                "label": ranked.label,
+                "similarity": round(float(ranked.similarity), 4),
+                "from_user": bool(ranked.id),
+            }
+            for ranked in memory.suggest(page, rect, current, limit)
+        ]
+        return answer, b""
+
+    def save_memory(self, request):
+        """
+        Merges the corrections of this session into the memory's main files,
+        and writes the lyrics that were read to lyrics.json.
+        """
+        import lyrics
+        from corrections_memory import JOURNAL_NAME, read_session
+
+        answer = {"corrections": 0, "merged": 0, "letters": 0}
+        # A session left from before is merged when the memory is opened
+        session = Path(self.data_dir) / JOURNAL_NAME
+        if self.memory is None and session.exists() and session.stat().st_size:
+            answer["merged"] = len(read_session(self.data_dir))
+            self.open_memory()
+            answer["corrections"] = len(self.memory.entries)
+        elif self.memory is not None:
+            answer["merged"] = self.memory.session_length
+            if self.memory.unsaved:  # nothing is written for nothing
+                self.memory.save()
+            answer["corrections"] = len(self.memory.entries)
+        pages = [p for p in self.pages.values() if p.read_lyrics]
+        if pages:
+            images = self.open_images()
+            answer["letters"] = lyrics.save(images, pages, self.load_tesseract())
+        return answer, b""
+
+    def find_item(self, content):
+        """The recognized page and the item number a request is about."""
+        id, number = content.get("id"), content.get("item")
+        if not is_int(id) or not is_int(number):
+            raise RequestError("bad_request", "id and item must be numbers")
+        pages = [p for (i, _), p in self.pages.items() if i == id]
+        if not pages:
+            self.open_images().get(id)  # unknown_id if there is no such image
+            raise RequestError("not_recognized", f"Image {id} has not been recognized")
+        if "page_area" in content:
+            pages = [p for p in pages if p.page_area == content["page_area"]]
+            if not pages:
+                raise RequestError("bad_request", "There is no such page_area")
+        elif len(pages) > 1:
+            raise RequestError("bad_request", "page_area is needed for a spread")
+        page = pages[0]
+        signs, regions = number_items(page)
+        if number not in signs and number not in regions:
+            raise RequestError("unknown_item", f"Image {id} has no item {number}")
+        return page, number
+
+    def read_lyrics(self, pages):
+        """Reads the syllables that changed, as the app does after an edit."""
+        import lyrics
+
+        reader = self.load_tesseract()
+        syllables = [(p, boxes) for p in pages for boxes in lyrics.update(p)]
+        for (page, boxes), readings in zip(syllables, lyrics.read(syllables, reader)):
+            page.lyric_readings[boxes] = readings
+        for page in pages:
+            lyrics.update(page)
 
     def load_model(self):
         """The latest model, downloaded the first time."""
@@ -421,10 +698,15 @@ class Session:
         try:
             if self.memory is None:
                 self.memory = CorrectionsMemory(
-                    self.open_images(), model, metadata.model_version, reference
+                    self.open_images(),
+                    model,
+                    metadata.model_version,
+                    reference,
+                    keep_session=True,
                 )
-            else:
-                self.memory.load()  # the app may have saved corrections since
+                # Left from a session that stopped before it was merged
+                if self.memory.unsaved:
+                    self.memory.save()
         except StoreError:
             raise
         except Exception as e:
@@ -445,16 +727,61 @@ class Session:
 # ---- answers about pages ---------------------------------------------------
 
 
-def describe_recognized(page) -> dict:
-    """A page as RECOGNIZE returns it: its lines, and its items."""
-    from page_edits import REASON_MEMORY, REASON_USER
+def number_items(page) -> tuple[dict, dict]:
+    """
+    Gives each box of a page its item number, which it keeps: a sign removed as
+    lyric text keeps it, and so does a region that is made a sign again. New
+    boxes get the next one. Returns {number: match} and {number: (rect, reasons)},
+    and sets `item` on each match.
+    """
+    numbers = page.item_numbers
+    seen = {}
 
-    segmentation = page.segmentation
-    items = []
+    def number(rect):
+        rect = tuple(int(v) for v in rect)
+        # Two boxes can be the same; they are told apart by their order
+        key = (rect, seen.get(rect, 0))
+        seen[rect] = key[1] + 1
+        return numbers.setdefault(key, len(numbers))
+
+    signs = {}
     for match in page.matches:
         r = match.bounding_rect
+        match.item = number((r.x, r.y, r.w, r.h))
+        signs[match.item] = match
+    reasons = {}
+    for rect, reason in page.removed_regions:
+        found = reasons.setdefault(tuple(int(v) for v in rect), [])
+        if reason not in found:
+            found.append(reason)
+    regions = {number(rect): (rect, found) for rect, found in reasons.items()}
+    return signs, regions
+
+
+def describe_recognized(page) -> dict:
+    """A page as RECOGNIZE returns it: its lines, and its items."""
+    segmentation = page.segmentation
+    return {
+        "id": page.image_id,
+        "page_area": page.page_area,
+        "width": int(page.preprocessed_image.shape[1]),
+        "height": int(page.preprocessed_image.shape[0]),
+        "baselines": [int(y) for y in segmentation.baselines or []],
+        "textlines": [int(y) for y in segmentation.textlines or []],
+        "items": describe_items(page),
+    }
+
+
+def describe_items(page) -> list[dict]:
+    """The items of a page: its signs in reading order, then the removed regions."""
+    from page_edits import REASON_MEMORY, REASON_USER
+
+    signs, regions = number_items(page)
+    items = []
+    for number, match in signs.items():
+        r = match.bounding_rect
         item = {
-            "item": len(items),
+            "item": number,
             "box": [int(r.x), int(r.y), int(r.w), int(r.h)],
             "kind": "ignored" if match.user_ignored else "sign",
             "label": match.label,
@@ -475,14 +802,9 @@ def describe_recognized(page) -> dict:
             item["similarity"] = round(float(match.memory_similarity), 4)
         items.append(item)
 
-    regions = {}
-    for rect, reason in page.removed_regions:
-        reasons = regions.setdefault(tuple(int(v) for v in rect), [])
-        if reason not in reasons:
-            reasons.append(reason)
-    for box, reasons in regions.items():
+    for number, (box, reasons) in regions.items():
         item = {
-            "item": len(items),
+            "item": number,
             "box": list(box),
             "kind": "lyric",
             "set_by": (
@@ -505,19 +827,52 @@ def describe_recognized(page) -> dict:
                     )
                 }
         items.append(item)
-
-    return {
-        "id": page.image_id,
-        "page_area": page.page_area,
-        "width": int(page.preprocessed_image.shape[1]),
-        "height": int(page.preprocessed_image.shape[0]),
-        "baselines": [int(y) for y in segmentation.baselines or []],
-        "textlines": [int(y) for y in segmentation.textlines or []],
-        "items": items,
-    }
+    return items
 
 
 # ---- answers about images --------------------------------------------------
+
+
+def describe_group(number, element) -> dict:
+    """A note, martyria or tempo sign as GROUP returns it, with the items it was
+    made of."""
+    content = element.to_dict()
+    content.pop("id", None)
+    content.pop("components", None)
+
+    group = element.ocr_neume_group
+    base = group.base
+    joined = [g.base for g in element.joined_groups]
+    vareia = getattr(element, "vareia_group", None)
+    support = list(group.support)
+    if vareia is not None:
+        support += vareia.support
+    taken = {m.item for m in [base, *joined]} | (
+        {vareia.base.item} if vareia else set()
+    )
+    support = [
+        m for m in dict((m.item, m) for m in support).values() if m.item not in taken
+    ]
+
+    matches = [base, *joined, *support] + ([vareia.base] if vareia else [])
+    left = min(m.bounding_rect.x for m in matches)
+    top = min(m.bounding_rect.y for m in matches)
+    right = max(m.bounding_rect.x + m.bounding_rect.w for m in matches)
+    bottom = max(m.bounding_rect.y + m.bounding_rect.h for m in matches)
+
+    items = {"base": base.item}
+    if joined:
+        items["joined"] = [m.item for m in joined]
+    if support:
+        items["support"] = sorted(m.item for m in support)
+    if vareia is not None:
+        items["vareia"] = vareia.base.item
+    return {
+        "group": number,
+        **content,
+        "box": [int(left), int(top), int(right - left), int(bottom - top)],
+        "items": items,
+    }
 
 
 def describe(images, entry) -> dict:
@@ -807,6 +1162,15 @@ def is_bool(value):
     return isinstance(value, bool)
 
 
+# SET_ITEM's actions. "ignore" is also the memory's word for an ignored sign.
+ACTIONS = ("label", "confirm", "ignore", "lyric")
+IGNORE = "ignore"
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -822,6 +1186,7 @@ def serve(session: Session, requests, responses) -> int:
             write_message(responses, Message(Response.ERROR, 0, error))
             return 1
         if request is None:
+            session.save_on_exit()  # the client is gone without a SHUTDOWN
             break
         write_message(responses, session.answer(request))
     return 0

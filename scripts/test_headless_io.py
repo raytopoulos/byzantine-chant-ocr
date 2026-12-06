@@ -86,6 +86,15 @@ COLOR_REMOVED = QColor(230, 20, 20)
 COLOR_REMOVED_FILL = QColor(230, 20, 20, 55)
 COLOR_BASELINE = QColor(40, 110, 230, 140)
 COLOR_TEXTLINE = QColor(0, 150, 150, 160)
+# GROUP's notes, martyriae and tempo signs
+GROUP_COLORS = {
+    "note": QColor(120, 40, 200),
+    "martyria": QColor(170, 90, 0),
+    "tempo": QColor(0, 120, 120),
+}
+GROUP_FIELDS = ("accidental", "fthora", "gorgon", "time", "quality")
+COLOR_SELECTED = QColor(255, 200, 0)
+COLOR_SUGGESTION = QColor(0, 120, 60)
 
 # Longer JSON is cut short in the log: a recognized page has thousands of lines
 LOG_JSON_LENGTH = 1500
@@ -162,6 +171,9 @@ class ImageView(QGraphicsView):
         # Called with the point in the image and whether the stroke starts;
         # while it is set, dragging paints instead of moving
         self.on_paint = None
+        # Called with the point in the image when it is clicked without dragging
+        self.on_click = None
+        self.pressed_at = None
 
     def set_painting(self, on_paint):
         self.on_paint = on_paint
@@ -187,6 +199,7 @@ class ImageView(QGraphicsView):
         if self.on_paint and event.button() == Qt.MouseButton.LeftButton:
             self.on_paint(self.mapToScene(event.position().toPoint()), True)
         else:
+            self.pressed_at = event.position()
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -200,6 +213,12 @@ class ImageView(QGraphicsView):
             self.on_paint(None, False)
         else:
             super().mouseReleaseEvent(event)
+            moved = self.pressed_at is not None and (
+                (event.position() - self.pressed_at).manhattanLength() > 4
+            )
+            if self.on_click and self.pressed_at is not None and not moved:
+                self.on_click(self.mapToScene(event.position().toPoint()))
+            self.pressed_at = None
 
     def show_images(self, images) -> list[float]:
         """
@@ -259,8 +278,45 @@ class ImageView(QGraphicsView):
             if item["label"] is not None:
                 self.draw_caption(x + bx, by, caption, color).setToolTip(tooltip)
 
-    def draw_caption(self, x, y, caption, color):
-        """Writes a label above a box, the same size at any zoom."""
+    def draw_selected(self, box, x):
+        bx, by, w, h = box
+        frame = self.scene().addRect(
+            QRectF(x + bx - 2, by - 2, w + 4, h + 4), cosmetic_pen(COLOR_SELECTED, 4)
+        )
+        frame.setZValue(3)
+
+    def draw_groups(self, groups, x):
+        """The notes from GROUP, around the boxes they were made of."""
+        scene = self.scene()
+        for group in groups:
+            color = GROUP_COLORS.get(group["type"], COLOR_UNCLASSIFIED)
+            bx, by, w, h = group["box"]
+            outline = scene.addRect(
+                QRectF(x + bx - 4, by - 4, w + 8, h + 8),
+                cosmetic_pen(color, 1.5, Qt.PenStyle.DashDotLine),
+            )
+            outline.setZValue(1)
+            caption = group.get("neume") or group["type"]
+            extras = [group[k] for k in GROUP_FIELDS if k in group]
+            if group.get("vareia"):
+                extras.insert(0, "vareia")
+            tooltip = "\n".join(
+                [
+                    f"group {group['group']}: {group['type']}, line {group['line']}",
+                    caption,
+                    *extras,
+                    "items: "
+                    + ", ".join(f"{k} {v}" for k, v in group["items"].items()),
+                ]
+            )
+            outline.setToolTip(tooltip)
+            text = self.draw_caption(
+                x + bx - 4, by + h + 4, " ".join([caption, *extras]), color, True
+            )
+            text.setToolTip(tooltip)
+
+    def draw_caption(self, x, y, caption, color, below=False):
+        """Writes a label above a box (or below it), the same size at any zoom."""
         text = self.scene().addSimpleText(caption)
         font = QFont()
         font.setPointSize(7)
@@ -268,7 +324,10 @@ class ImageView(QGraphicsView):
         text.setBrush(QBrush(color))
         text.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
         # In screen pixels, because of the flag: above the box
-        text.setTransform(QTransform.fromTranslate(0, -text.boundingRect().height()))
+        if not below:
+            text.setTransform(
+                QTransform.fromTranslate(0, -text.boundingRect().height())
+            )
         text.setPos(x, y)
         text.setZValue(2)
         return text
@@ -305,6 +364,12 @@ class TestMenu(QWidget):
         self.masks = {}
         # From RECOGNIZE: (id, page area) -> page with its items
         self.recognized = {}
+        # From GROUP: (id, page area) -> its groups
+        self.grouped = {}
+        # The labels RECOGNIZE gave, and the item clicked: (id, page area, number)
+        self.labels = None
+        self.selected = None
+        self.page_starts = []
         self.last_point = None
 
         self.next_id = 1
@@ -354,6 +419,14 @@ class TestMenu(QWidget):
 
         self.btnRecognize = QPushButton("Recognize selected")
         self.btnRecognize.clicked.connect(self.send_recognize)
+        self.btnGroup = QPushButton("Group selected")
+        self.btnGroup.setToolTip(
+            "Asks for the notes made of the recognized signs, with the minimum "
+            "confidence below"
+        )
+        self.btnGroup.clicked.connect(lambda: self.send_group(self.selected_ids()))
+        self.chkGroups = QCheckBox("Show groups")
+        self.chkGroups.setChecked(True)
         self.chkLyrics = QCheckBox("Lyrics with Tesseract")
         self.chkAutofill = QCheckBox("Autofill from memory")
         self.chkBoxes = QCheckBox("Show boxes")
@@ -366,13 +439,15 @@ class TestMenu(QWidget):
         self.spnMinConfidence.setSingleStep(0.05)
         self.spnMinConfidence.setValue(0.7)  # InterpretationOptions
         self.spnMinConfidence.setToolTip(
-            "Signs at or below this are ignored in the notes. Only the colours "
-            "change: the client decides this, without asking the app."
+            "Signs at or below this are ignored in the notes. The colours are "
+            "the client's; the groups are asked for again."
         )
+        self.spnMinConfidence.valueChanged.connect(self.regroup)
         for signal in (
             self.chkBoxes.toggled,
             self.chkLines.toggled,
             self.chkUnclassified.toggled,
+            self.chkGroups.toggled,
             self.spnMinConfidence.valueChanged,
         ):
             signal.connect(self.show_current)
@@ -402,6 +477,34 @@ class TestMenu(QWidget):
         self.chkLive = QCheckBox("Preprocess after each stroke")
         self.chkLive.setChecked(True)
 
+        self.lblItem = QLabel("Click a box on the preprocessed page")
+        self.lblItem.setMinimumWidth(260)
+        self.cmbLabel = QComboBox()
+        self.cmbLabel.setEditable(True)
+        self.cmbLabel.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.cmbLabel.setMinimumWidth(220)
+        self.cmbLabel.suggestion_count = 0
+        self.btnSetLabel = QPushButton("Set label")
+        self.btnSetLabel.clicked.connect(self.set_label)
+        self.btnSure = QPushButton("I'm sure")
+        self.btnSure.clicked.connect(lambda: self.send_set_item("confirm"))
+        self.btnIgnore = QPushButton("Ignore")
+        self.btnIgnore.clicked.connect(lambda: self.send_set_item("ignore"))
+        self.btnLyric = QPushButton("Lyric text")
+        self.btnLyric.clicked.connect(lambda: self.send_set_item("lyric"))
+        self.chkRemember = QCheckBox("Remember")
+        self.chkRemember.setChecked(True)
+        self.chkRemember.setToolTip("Adds the correction to the corrections memory")
+        self.btnSuggest = QPushButton("Suggestions")
+        self.btnSuggest.setToolTip("Asks again what the memory would suggest")
+        self.btnSuggest.clicked.connect(self.send_suggestions)
+        self.btnSaveMemory = QPushButton("Save memory")
+        self.btnSaveMemory.setToolTip(
+            "Merges this session's corrections into corrections.json and "
+            "memory.npz, and writes the lyrics that were read"
+        )
+        self.btnSaveMemory.clicked.connect(lambda: self.send(Request.SAVE_MEMORY))
+
         self.lstImages = QListWidget()
         self.lstImages.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.lstImages.itemSelectionChanged.connect(self.update_status)
@@ -429,6 +532,7 @@ class TestMenu(QWidget):
 
         self.rawView = ImageView()
         self.preprocessedView = ImageView()
+        self.preprocessedView.on_click = self.select_at
         self.lblRaw = QLabel()
         self.lblPreprocessed = QLabel()
 
@@ -489,11 +593,30 @@ class TestMenu(QWidget):
         recognizing.addWidget(self.chkBoxes)
         recognizing.addWidget(self.chkLines)
         recognizing.addWidget(self.chkUnclassified)
+        recognizing.addSpacing(16)
+        recognizing.addWidget(self.btnGroup)
+        recognizing.addWidget(self.chkGroups)
         recognizing.addWidget(QLabel("min confidence"))
         recognizing.addWidget(self.spnMinConfidence)
         recognizing.addSpacing(16)
         recognizing.addWidget(self.lblLegend)
         recognizing.addStretch()
+
+        correcting = QHBoxLayout()
+        correcting.addWidget(self.lblItem)
+        for widget in (
+            self.cmbLabel,
+            self.btnSetLabel,
+            self.btnSure,
+            self.btnIgnore,
+            self.btnLyric,
+            self.chkRemember,
+            self.btnSuggest,
+        ):
+            correcting.addWidget(widget)
+        correcting.addSpacing(16)
+        correcting.addWidget(self.btnSaveMemory)
+        correcting.addStretch()
 
         images = QSplitter()
         images.addWidget(self.lstImages)
@@ -520,8 +643,10 @@ class TestMenu(QWidget):
         layout.addLayout(options)
         layout.addLayout(brushes)
         layout.addLayout(recognizing)
+        layout.addLayout(correcting)
         layout.addWidget(parts, 1)
 
+        self.show_suggestions(None)
         self.start_app()
         self.request_list()
 
@@ -549,6 +674,7 @@ class TestMenu(QWidget):
         self.btnRequest.setEnabled(selected)
         self.btnPreprocess.setEnabled(selected)
         self.btnRecognize.setEnabled(selected)
+        self.btnGroup.setEnabled(selected)
 
     def on_finished(self, exit_code, _):
         self.log(f"the app stopped with exit code {exit_code}")
@@ -609,8 +735,36 @@ class TestMenu(QWidget):
             else:
                 self.on_list(answer)
         elif request == Request.RECOGNIZE and answer.type == Response.OK:
+            self.set_labels(answer.json["labels"])
             for page in answer.json["pages"]:
                 self.recognized[page["id"], page["page_area"]] = page
+                self.grouped.pop((page["id"], page["page_area"]), None)
+            if self.selected and self.selected[0] in {
+                p["id"] for p in answer.json["pages"]
+            }:
+                self.select(None)
+            self.show_current()
+            if self.chkGroups.isChecked():
+                self.send_group(sorted({p["id"] for p in answer.json["pages"]}))
+        elif request == Request.SET_ITEM and answer.type == Response.OK:
+            for item in answer.json["changed"]:
+                page = self.recognized.get((item["id"], item["page_area"]))
+                if page is None:
+                    continue
+                numbers = [i["item"] for i in page["items"]]
+                fields = {k: v for k, v in item.items() if k not in ("id", "page_area")}
+                if item["item"] in numbers:
+                    page["items"][numbers.index(item["item"])] = fields
+                else:
+                    page["items"].append(fields)
+            self.show_current()
+            self.regroup()
+            self.send_suggestions()
+        elif request == Request.GET_SUGGESTIONS and answer.type == Response.OK:
+            self.show_suggestions(answer.json)
+        elif request == Request.GROUP and answer.type == Response.OK:
+            for page in answer.json["pages"]:
+                self.grouped[page["id"], page["page_area"]] = page["groups"]
             self.show_current()
         elif request == Request.PREPROCESS and answer.type == Response.OK:
             # Those items were on the old pages
@@ -618,6 +772,13 @@ class TestMenu(QWidget):
             self.recognized = {
                 key: page for key, page in self.recognized.items() if key[0] not in done
             }
+            self.grouped = {
+                key: groups
+                for key, groups in self.grouped.items()
+                if key[0] not in done
+            }
+            if self.selected and self.selected[0] in done:
+                self.select(None)
             self.on_images(answer)
             self.request_list()  # now they have a preprocessed version
 
@@ -695,6 +856,154 @@ class TestMenu(QWidget):
                 "autofill": self.chkAutofill.isChecked(),
             },
         )
+
+    def send_group(self, ids):
+        self.send(
+            Request.GROUP,
+            {"ids": ids, "min_confidence": self.spnMinConfidence.value()},
+        )
+
+    def regroup(self):
+        """Another minimum confidence makes other notes."""
+        id = self.current_id()
+        if self.chkGroups.isChecked() and any(k[0] == id for k in self.grouped):
+            self.send_group([id])
+
+    # ---- corrections ---------------------------------------------------
+
+    def set_labels(self, labels):
+        """The list to choose from, as in the app: the model's, then Neanes'."""
+        if labels == self.labels:
+            return
+        self.labels = labels
+        box = self.cmbLabel
+        box.clear()
+        box.suggestion_count = 0
+        for label in labels["model"]:
+            box.addItem(label, label)
+        for title, more in labels["neanes"].items():
+            box.addItem(f"— Neanes: {title} —")
+            box.model().item(box.count() - 1).setFlags(Qt.ItemFlag.NoItemFlags)
+            for label in more:
+                box.addItem(label, label)
+
+    def select_at(self, point):
+        """Selects the smallest item under a click on the preprocessed page."""
+        id = self.current_id()
+        found = []
+        for about, x in self.page_starts:
+            page = self.recognized.get((id, about["page_area"]))
+            if page is None:
+                continue
+            for item in page["items"]:
+                bx, by, w, h = item["box"]
+                if x + bx <= point.x() <= x + bx + w and by <= point.y() <= by + h:
+                    found.append((w * h, about["page_area"], item["item"]))
+        self.select(min(found, key=lambda f: f[0]) if found else None)
+
+    def select(self, found):
+        self.selected = (self.current_id(), found[1], found[2]) if found else None
+        self.show_suggestions(None)
+        self.show_current()
+        self.send_suggestions()
+
+    def selected_item(self):
+        if self.selected is None:
+            return None
+        id, area, number = self.selected
+        page = self.recognized.get((id, area))
+        if page is None:
+            return None
+        return next((i for i in page["items"] if i["item"] == number), None)
+
+    def send_suggestions(self):
+        if self.selected_item() is not None:
+            id, area, number = self.selected
+            self.send(
+                Request.GET_SUGGESTIONS, {"id": id, "page_area": area, "item": number}
+            )
+
+    def show_suggestions(self, answer):
+        """Describes the selected item, with the suggestions on top of the list."""
+        item = self.selected_item()
+        for widget in (
+            self.cmbLabel,
+            self.btnSetLabel,
+            self.btnSure,
+            self.btnIgnore,
+            self.btnLyric,
+            self.btnSuggest,
+        ):
+            widget.setEnabled(item is not None)
+        box = self.cmbLabel
+        if box.suggestion_count:
+            for _ in range(box.suggestion_count + 1):  # and the separator
+                box.removeItem(0)
+            box.suggestion_count = 0
+        if item is None:
+            self.lblItem.setText("Click a box on the preprocessed page")
+            return
+
+        text = f"#{item['item']} {item['kind']}"
+        if item["kind"] == "lyric":
+            text += f" ({', '.join(item['reasons'])})"
+            if "text" in item:
+                text += f" “{item['text']}”"
+            predicted = answer and answer.get("predicted")
+        else:
+            text += f": {item['label']} ({item['set_by']})"
+            predicted = item["predicted"]
+        if predicted:
+            text += f", model: {predicted['label']} {predicted['confidence']:.0%}"
+        self.lblItem.setText(text)
+        if answer is None:
+            return
+
+        font = QFont(box.font())
+        font.setBold(True)
+        suggestions = answer["suggestions"]
+        for i, suggestion in enumerate(suggestions):
+            box.insertItem(i, suggestion["label"], suggestion["label"])
+            box.setItemData(i, font, Qt.ItemDataRole.FontRole)
+            box.setItemData(i, QBrush(COLOR_SUGGESTION), Qt.ItemDataRole.ForegroundRole)
+            source = (
+                "one of your corrections" if suggestion["from_user"] else "a known sign"
+            )
+            box.setItemData(
+                i,
+                f"Looks like {source} (similarity {suggestion['similarity']:.2f})",
+                Qt.ItemDataRole.ToolTipRole,
+            )
+        if suggestions:
+            box.insertSeparator(len(suggestions))
+        box.suggestion_count = len(suggestions)
+        # The best suggestion, or else what the item is now
+        if suggestions:
+            box.setCurrentIndex(0)
+        else:
+            box.setCurrentIndex(box.findData(answer["current"]))
+
+    def set_label(self):
+        label = self.cmbLabel.currentData() or self.cmbLabel.currentText().strip()
+        self.send_set_item("label", label)
+
+    def send_set_item(self, action, label=None):
+        if self.selected_item() is None:
+            return
+        id, area, number = self.selected
+        content = {
+            "id": id,
+            "page_area": area,
+            "item": number,
+            "action": action,
+            "remember": self.chkRemember.isChecked(),
+            # The options are the client's: the same as for RECOGNIZE
+            "autofill": self.chkAutofill.isChecked(),
+            "lyrics": self.chkLyrics.isChecked(),
+        }
+        if label is not None:
+            content["label"] = label
+        self.send(Request.SET_ITEM, content)
 
     # ---- brushes -------------------------------------------------------
 
@@ -825,6 +1134,8 @@ class TestMenu(QWidget):
         ):
             pages = self.images.get((id, version), [])
             starts = view.show_images([image for _, image in pages])
+            if version == "preprocessed":
+                self.page_starts = [(about, x) for (about, _), x in zip(pages, starts)]
             if version == "preprocessed" and self.chkBoxes.isChecked():
                 for (about, _), x in zip(pages, starts):
                     page = self.recognized.get((id, about["page_area"]))
@@ -836,6 +1147,15 @@ class TestMenu(QWidget):
                             self.chkLines.isChecked(),
                             self.chkUnclassified.isChecked(),
                         )
+                    groups = self.grouped.get((id, about["page_area"]))
+                    if groups is not None and self.chkGroups.isChecked():
+                        view.draw_groups(groups, x)
+                    item = self.selected_item()
+                    if item is not None and self.selected[:2] == (
+                        id,
+                        about["page_area"],
+                    ):
+                        view.draw_selected(item["box"], x)
             if not pages:
                 label.setText(f"{version}: not requested yet")
                 continue
@@ -848,6 +1168,9 @@ class TestMenu(QWidget):
                 items = [item for page in found for item in page["items"]]
                 lyrics = sum(item["kind"] == "lyric" for item in items)
                 text += f", {len(items) - lyrics} signs, {lyrics} removed as text"
+                groups = [self.grouped.get((id, a["page_area"])) for a, _ in pages]
+                if all(g is not None for g in groups):
+                    text += f", {sum(len(g) for g in groups)} groups"
             label.setText(text)
         if id in self.masks:
             self.rawView.set_overlay(self.masks[id][1])

@@ -55,7 +55,7 @@ message).
 | --- | --- | --- | --- |
 | `0x01` ✅ | `HELLO` | `{protocol: 1}` | `{protocol, app_version, requests}`, the types it knows |
 | `0x02` ✅ | `PING` | anything | the same JSON and data, to test a client |
-| `0x03` ✅ | `SHUTDOWN` | | empty, then the app stops |
+| `0x03` ✅ | `SHUTDOWN` | | `{saved?}`, then the app stops; `saved` if corrections were merged (see `SAVE_MEMORY`) |
 | `0x04` | `CANCEL` | `{id}` | the request with that id ends with the error `cancelled` |
 
 ### Model
@@ -153,7 +153,8 @@ with `mask`: whether a mask is saved for the image. Otherwise `version` is `raw`
 | Type | Name | Request | Answer |
 | --- | --- | --- | --- |
 | `0x30` ✅ | `PREPROCESS` | `{ids, from?, options, masks?}` + the masks | the same as `REQUEST_IMAGE` gives for `preprocessed` |
-| `0x31` ✅ | `RECOGNIZE` | `{ids, lyrics?, autofill?}` | `{pages: [{id, page_area, width, height, baselines, textlines, items}]}` |
+| `0x31` ✅ | `RECOGNIZE` | `{ids, lyrics?, autofill?}` | `{pages: [{id, page_area, width, height, baselines, textlines, items}], labels}` |
+| `0x32` ✅ | `GROUP` | `{ids, min_confidence?, martyria_confidence?}` | `{pages: [{id, page_area, groups}]}` |
 
 #### PREPROCESS
 
@@ -214,7 +215,10 @@ entry for each, in that order. Its boxes are on the preprocessed page, which is
 - `lyrics` (default false) reads the text that was removed with Tesseract. If it
   isn't installed: `no_tesseract`.
 - The app keeps the result for the requests below, until the image is preprocessed
-  again.
+  or recognized again.
+- `labels` are the labels a sign can be given: `{model: [...], neanes: {title:
+  [...]}}`, the model's classes and the Neanes signs it has no class for, as in
+  the app's list.
 
 An **item** is a box on the page, either a sign or a removed region:
 
@@ -243,29 +247,131 @@ An **item** is a box on the page, either a sign or a removed region:
   initial also has `initial: {greek, english}`, each `{text, confidence}` or
   `null`.
 - The signs come first, by line, then the removed regions.
-- The number of an item stays the same until its image is preprocessed again.
+- An item keeps its number until its image is preprocessed or recognized again,
+  also when it changes kind: a sign removed as lyric text is the same item, and so
+  is a region that is made a sign again. So the numbers are not always in order.
 - The colors in the app: green at 90% and above, orange above the minimum
   confidence, magenta (dashed) at or below it, blue set by the user, teal from
   memory, red removed as text.
+
+#### GROUP
+
+Puts the signs that `RECOGNIZE` found together into notes, martyriae and tempo
+signs, as the app does when it saves a `.byzocr` file. It uses the last
+`RECOGNIZE` of each page, with the labels it has now; a page that hasn't been
+recognized since it was preprocessed is the error `not_recognized`.
+
+- `min_confidence` (default 0.7) and `martyria_confidence` (default 0.8), from 0
+  to 1, are the app's thresholds. A sign at or below `min_confidence` is left out,
+  so changing them needs only another `GROUP`.
+- Groups are made from the boxes alone: a base neume that touches the baseline
+  starts a note, and the signs on the same line that overlap it horizontally go
+  with it. Nothing about it is learned.
+
+```json
+{
+  "group": 5, "type": "note", "line": 2,
+  "neume": "kentimata", "gorgon": "gorgonAbove",
+  "box": [361, 902, 48, 76],
+  "items": {"base": 14, "joined": [16], "support": [15], "vareia": 13}
+}
+```
+
+- `type` is `note`, `martyria` or `tempo`. A note has `neume` and whichever of
+  `accidental`, `fthora`, `gorgon`, `time`, `quality` and `vareia` it has, with the
+  values a `.byzocr` file has; a martyria may have `fthora`, a tempo sign `neume`.
+- `items` are the numbers of the `RECOGNIZE` items it was made of. `base` started
+  it. `joined` are base neumes of the groups after it that were made part of it,
+  such as the second kentima of kentimata. `support` are the other signs found
+  with it; not all of them have to change the note. `vareia` is a vareia before it.
+- One item can be in two groups, when two neumes overlap. A sign that isn't in any
+  group was too unsure, not on a line, or not used.
+- `box` holds all of its items. `group` counts from 0 on each page, in reading
+  order.
 
 ### Corrections
 
 | Type | Name | Request | Answer |
 | --- | --- | --- | --- |
-| `0x40` | `SET_ITEM` | `{id, item, action, label?}` | `{changed: [{id, item, ...}]}` |
-| `0x41` | `GET_SUGGESTIONS` | `{id, item}` | `{suggestions: [{label, similarity, from_user}]}` |
-| `0x42` | `SET_OPTIONS` | `{memory?, autofill?, lyrics?}` | `{changed: [...]}`, or an error if Tesseract is missing |
+| `0x40` ✅ | `SET_ITEM` | `{id, page_area?, item, action, label?, remember?, autofill?, lyrics?}` | `{changed: [{id, page_area, item, ...}], remembered, memory_error?}` |
+| `0x41` ✅ | `GET_SUGGESTIONS` | `{id, page_area?, item, limit?}` | `{current, suggestions: [{label, similarity, from_user}], predicted?}` |
 
-`action` is `label`, `confirm` ("I'm sure"), `lyric` or `ignore`. One correction
-can change other items, because of autofill and because syllables are read again,
-so the answer has every item that is different now.
+The options are the client's: each request says what it wants, and the app keeps
+none of them.
+
+Both are about an item of the last `RECOGNIZE` (`not_recognized` without one, and
+`unknown_item` if it has no such number). `page_area` is needed only for a
+two-page spread.
+
+#### SET_ITEM
+
+What choosing in the app's list does:
+
+| `action` | On a sign | On a removed region |
+| --- | --- | --- |
+| `label` | gets `label`, at 100% | is made a sign with `label` |
+| `confirm` ("I'm sure") | keeps its label, or the model's, at 100% | is made a sign with the model's label |
+| `ignore` | is left out of the notes, without calling it text | is made a sign, and ignored |
+| `lyric` | is removed as lyric text | nothing: it is text already |
+
+- `label` must be one of the `labels` from `RECOGNIZE`: `unknown_label` if not. If
+  the model has no label to `confirm` or to give a region, the error is `no_label`
+  and nothing changes.
+- `remember` (default true) adds the correction to the corrections memory, where
+  autofill and suggestions use it at once. It is kept in the session file right
+  away, and reaches the main files with `SAVE_MEMORY` (see there). `ignore` only
+  forgets an earlier correction of the sign. If the sign can't be remembered, such
+  as a box with no ink, the change is still made: `remembered` is false and
+  `memory_error` tells why.
+- `autofill` and `lyrics` (default false) are as in `RECOGNIZE`: autofill is done
+  again on the page, and the syllables that changed are read again. Without them,
+  what was filled in or read before is left as it is.
+- One correction can change other items, through autofill and syllables read
+  again, so `changed` has every item that is different now, as `RECOGNIZE` gives
+  them. An item that wasn't there before is new; none goes away.
+- The notes can be different too: ask `GROUP` again.
+
+#### GET_SUGGESTIONS
+
+The labels at the top of the app's list: those whose examples look more like the
+sign than its `current` label does, best first. An example is a known sign of the
+model, or one of the user's corrections (`from_user`). It works with or without
+`autofill`, which only fills in what looks very much like a correction.
+
+- `current` is the item's label, `ignore` for an ignored sign, or `lyric` for a
+  removed region. `suggestions` is empty if the current label looks best.
+- `limit` (default 3, up to 50) is how many at most.
+- A removed region also has `predicted`: what the model would call it, or `null`.
+  Signs have it already in their item.
+- If the memory can't be used: `memory`.
 
 ### Results
 
 | Type | Name | Request | Answer |
 | --- | --- | --- | --- |
-| `0x50` | `GET_RESULT` | `{min_confidence?, martyria_confidence?}` | `{groups}` + the contents of a `.byzocr` file |
-| `0x51` | `SAVE_MEMORY` | | `{corrections, lyrics}`, the numbers written to the two JSON files |
+| `0x50` | `GET_RESULT` | `{ids, min_confidence?, martyria_confidence?}` | the contents of a `.byzocr` file |
+| `0x51` ✅ | `SAVE_MEMORY` | | `{corrections, merged, letters}` |
+
+#### SAVE_MEMORY
+
+Corrections are written in two steps, so that each one is safe at once but the
+large files aren't written again for each:
+
+- `SET_ITEM` adds a line of a few kilobytes to `corrections.session.jsonl` in the
+  data folder: the correction with its embedding, or that one was removed.
+- `SAVE_MEMORY` merges those into `corrections.json` and `memory.npz`, and
+  empties the session file. Both are read again first, so corrections that the app
+  saved meanwhile are kept. A client can send it when its own document is saved,
+  or when the user is done with a page.
+- The app also merges at `SHUTDOWN`, when the client is gone without one, and when
+  the memory is opened and a session is left from before, such as after a crash.
+  A merge that is interrupted is done again from the session file, which does no
+  harm.
+- It also writes the lyrics read with Tesseract on the recognized pages to
+  `lyrics.json`. Those are only in memory until then; they can be read again.
+- `corrections` is how many the memory has now, `merged` how many changes were
+  merged, and `letters` how many letters were written. Without changes, the
+  memory's files are not written at all.
 
 ## A session
 
@@ -273,7 +379,8 @@ so the answer has every item that is different now.
 HELLO → LOAD_MODEL → LOAD_IMAGE → REQUEST_IMAGE (raw)
 PREPROCESS
 PREPROCESS with a mask     after each brush stroke
-RECOGNIZE → SET_ITEM …
+RECOGNIZE → GROUP
+GET_SUGGESTIONS → SET_ITEM → GROUP …
 GET_RESULT → SAVE_MEMORY → SHUTDOWN
 ```
 

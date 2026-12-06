@@ -17,6 +17,9 @@ class InterpretedNeumeGroup:
     def __init__(self):
         self.id: int = -1
         self.ocr_neume_group: NeumeGroup | None = None
+        # Groups after the first that were combined into this one, such as the
+        # second kentima of kentimata
+        self.joined_groups: list[NeumeGroup] = []
 
     def to_dict(self):
         d = {
@@ -45,6 +48,7 @@ class NoteGroup(InterpretedNeumeGroup):
         self.time: TimeNeume | None = None
         self.quality: VocalExpressionNeume | None = None
         self.vareia: bool = False
+        self.vareia_group: NeumeGroup | None = None
 
     def to_dict(self):
         d = {
@@ -97,7 +101,7 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
 
     groups = group_matches(analysis, options)
 
-    vareia = False
+    vareia = None  # the group of a vareia, until the next note
 
     i = 0
 
@@ -126,7 +130,7 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
                     )
                 ):
                     # Combine the kentima with the oligon and skip ahead
-                    g.support.extend(next.support)
+                    join(e, g, next)
                     i += 1
                     e.base = process_oligon_with_middle_kentima(g)
                 else:
@@ -155,7 +159,7 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
                 ):
                     # Combine the apostrofos with the elafron
                     e.base = QuantitativeNeume.RunningElaphron
-                    g.support.extend(next.support)
+                    join(e, g, next)
                     i += 1
 
                 elif (
@@ -167,7 +171,7 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
                 ):
                     # Combine apostrofos + petasti+elafron
                     e.base = QuantitativeNeume.PetastiPlusRunningElaphron
-                    g.support.extend(next.support)
+                    join(e, g, next)
                     i += 1
 
                 elif (
@@ -185,7 +189,7 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
                     # Combine into a double apostrofos when the top of the next apostrofos is
                     # very close to the bottom of the previous apostrofos
                     e.base = QuantitativeNeume.DoubleApostrophos
-                    g.support.extend(next.support)
+                    join(e, g, next)
                     i += 1
 
             elif g.base.label == "elafron_syndesmos":
@@ -202,7 +206,7 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
                     e.base = QuantitativeNeume.ElaphronPlusApostrophos
                     # Sometimes the apostrofos is double detected
                     if next is not None and next.base == apostrofos[0]:
-                        g.support.extend(next.support)
+                        join(e, g, next)
                         i += 1
 
             elif g.base.label == "elafron_apostrofos":
@@ -211,7 +215,7 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
 
                 # Sometimes the apostrofos is double detected
                 if apostrofos and next is not None and next.base == apostrofos[0]:
-                    g.support.extend(next.support)
+                    join(e, g, next)
                     i += 1
 
             elif g.base.label == "hamili":
@@ -224,7 +228,7 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
                     and next.base.label == "kentima"
                 ):
                     e.base = QuantitativeNeume.Kentemata
-                    g.support.extend(next.support)
+                    join(e, g, next)
                     i += 1
 
             elif g.base.label == "vareia":
@@ -236,7 +240,7 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
                 #   i += 1
                 #   continue;
                 # }
-                vareia = True
+                vareia = g
                 i += 1
                 continue
 
@@ -267,9 +271,10 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
             apply_endofonon(e, g)
             apply_stavros(e, g)
 
-            if vareia:
+            if vareia is not None:
                 e.vareia = True
-                vareia = False
+                e.vareia_group = vareia
+                vareia = None
 
             if e.base is not None:
                 elements.append(e)
@@ -315,6 +320,12 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
 
     for i, e in enumerate(elements):
         e.id = i
+
+
+def join(e: InterpretedNeumeGroup, g: NeumeGroup, other: NeumeGroup):
+    """Combines the next group into g, the group of e."""
+    g.support.extend(other.support)
+    e.joined_groups.append(other)
 
 
 def touches_baseline(match: ContourMatch, baseline: float) -> bool:
