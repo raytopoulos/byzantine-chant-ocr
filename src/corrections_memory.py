@@ -4,26 +4,41 @@ Everything is kept in the app's data folder:
 
     corrections.json  the corrections: labels, and where each crop is
     memory.npz        their embeddings; only a cache, made from the crops
+    corrections.session.jsonl
+                      changes since corrections.json was written, one per line,
+                      when they are kept as they are made (keep_session)
+
+save() merges the session into the two files and empties it. The file is read
+again then, so what another instance of the app saved meanwhile is kept. If the
+merge is interrupted, the session is still there and is merged again: adding a
+correction that is there already replaces it, and removing one that is gone does
+nothing, so that does no harm.
 
 A crop is a box on a preprocessed page; it has no file of its own. The pages are
 kept by image_store. They can be preprocessed again, which moves the boxes on
 them, but the boxes on the raw pages always stay right.
 """
 
+import base64
 import json
 import uuid
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+from PySide6.QtCore import QLockFile
 
-from embeddings import Embeddings, RankedLabel, embed, has_embedding
-from image_store import encode_json, is_missing_or_empty
+from embeddings import EMBEDDING_SIZE, Embeddings, RankedLabel, embed, has_embedding
+from image_store import LOCK_TIMEOUT_MS, StoreError, encode_json, is_missing_or_empty
 from ocr import make_test_image
 from util import write_atomically
 
 SCHEMA_VERSION = 1
+
+JOURNAL_NAME = "corrections.session.jsonl"
+LOCK_NAME = "corrections.json.lock"
 
 # The label of text that was mistaken for a neume
 LYRIC = "lyric"
@@ -46,11 +61,16 @@ MIN_SIMILARITY_WITHOUT_KNOWN = 0.7
 
 class CorrectionsMemory:
     """
-    Corrections count for `combined` as soon as they are added, but reach the
-    disk only with save(). load() goes back to what is on the disk.
+    Corrections count for `combined` as soon as they are added. With
+    `keep_session`, each change is also written to the session file at once, a
+    line of a few kilobytes, so none is lost if the app stops; save() merges them
+    into the main files. Without it, as in the app, they reach the disk only with
+    save(), and load() goes back to what is on the disk.
     """
 
-    def __init__(self, images, model, model_version, reference_path=None):
+    def __init__(
+        self, images, model, model_version, reference_path=None, keep_session=False
+    ):
         """
         `images` is the ImageStore with the pages. `reference_path` is the file with the
         known embeddings (see scripts/create_reference.py). Without one, or if
@@ -58,8 +78,14 @@ class CorrectionsMemory:
         """
         self.images = images
         self.root = images.root
+        self.keep_session = keep_session
         self._use_model(model, model_version, reference_path)
         self.load()
+
+    @property
+    def unsaved(self) -> bool:
+        """Whether there are changes that save() would write to the main files."""
+        return bool(self.pending) or self.session_length > 0
 
     def set_model(self, model, model_version, reference_path=None):
         """Changes to another model, keeping corrections that aren't saved."""
@@ -90,16 +116,91 @@ class CorrectionsMemory:
         return self._combined
 
     def load(self):
-        """Reads the corrections, dropping any that were not saved."""
+        """
+        Reads the corrections and the session, dropping changes that are in
+        neither.
+        """
         create_missing_files(self.root)
+        with self._locked():
+            entries, vectors, changes = self._read_files()
+        apply_changes(entries, vectors, changes, self.model_version)
+        self.entries = entries  # id -> entry
+        # Changes not in the session file yet (only without keep_session)
+        self.pending = []
+        self.session_length = len(changes)
+        self._build_memory(self._cache(vectors))
 
-        self.entries = read_corrections(self.root)  # id -> entry
-        self.unsaved = False
+    def save(self):
+        """
+        Merges the session, and the changes made here, into corrections.json and
+        memory.npz, which are read again first, and empties the session. Writes
+        the embeddings after the corrections: if it is interrupted, they are
+        completed by the next load().
+        """
+        create_missing_files(self.root)
+        self.images.refresh()
+        with self._locked():
+            entries, vectors, changes = self._read_files()
+            apply_changes(entries, vectors, changes + self.pending, self.model_version)
+            for entry in entries.values():
+                entry["preprocessed"] = self.images.locate(
+                    entry["raw"], entry["preprocessed"]
+                )
+            write_atomically(
+                self.root / "corrections.json", encode_corrections(entries.values())
+            )
+            self.entries = entries
+            self._build_memory(self._cache(vectors))
+            self.memory.save(self.root / "memory.npz")
+            write_atomically(self.root / JOURNAL_NAME, b"")
+        self.pending = []
+        self.session_length = 0
 
+    def _read_files(self):
+        """The saved corrections, their cached embeddings by id, and the session."""
+        entries = read_corrections(self.root)
         cached = read_embeddings(self.root / "memory.npz")
-        if cached is None or cached.model_version != self.model_version:
-            cached = Embeddings(self.model_version)
-        self._build_memory(cached)
+        vectors = {}
+        if cached is not None and cached.model_version == self.model_version:
+            vectors = dict(zip(cached.ids, cached.vectors))
+        return entries, vectors, read_session(self.root)
+
+    def _cache(self, vectors) -> Embeddings:
+        ids = [id for id in self.entries if id in vectors]
+        return Embeddings(
+            self.model_version,
+            [self.entries[id]["label"] for id in ids],
+            np.stack([vectors[id] for id in ids]) if ids else None,
+            ids,
+        )
+
+    def _record(self, change):
+        if not self.keep_session:
+            self.pending.append(change)
+            return
+        line = json.dumps(change, ensure_ascii=False, separators=(",", ":"))
+        with self._locked():
+            with open(self.root / JOURNAL_NAME, "ab+") as f:
+                # A line the app was writing when it stopped is unfinished, and
+                # would swallow this one
+                end = f.seek(0, 2)
+                if end:
+                    f.seek(end - 1)
+                    if f.read(1) != b"\n":
+                        line = "\n" + line
+                f.write((line + "\n").encode("utf-8"))
+        self.session_length += 1
+
+    @contextmanager
+    def _locked(self):
+        """While another instance of the app may be writing the files."""
+        lock = QLockFile(str(self.root / LOCK_NAME))
+        if not lock.tryLock(LOCK_TIMEOUT_MS):
+            raise StoreError(f"{self.root / 'corrections.json'} is in use")
+        try:
+            yield
+        finally:
+            lock.unlock()
 
     def rebuild_memory(self):
         """Computes every embedding again from the saved pages."""
@@ -227,7 +328,14 @@ class CorrectionsMemory:
         }
         self.memory.add(id, label, vector)
         self._combined = None
-        self.unsaved = True
+        self._record(
+            {
+                "op": "add",
+                "entry": self.entries[id],
+                "model_version": self.model_version,
+                "vector": encode_vector(vector),
+            }
+        )
         return id
 
     def find_correction(self, page, match) -> str | None:
@@ -242,25 +350,7 @@ class CorrectionsMemory:
         if id in self.memory.ids:
             self.memory.remove(id)
         self._combined = None
-        self.unsaved = True
-
-    def save(self):
-        """
-        Writes the embeddings last. If it is interrupted, they are completed by
-        the next load().
-        """
-        create_missing_files(self.root)
-        self.images.refresh()
-        for entry in self.entries.values():
-            entry["preprocessed"] = self.images.locate(
-                entry["raw"], entry["preprocessed"]
-            )
-
-        write_atomically(
-            self.root / "corrections.json", encode_corrections(self.entries.values())
-        )
-        self.memory.save(self.root / "memory.npz")
-        self.unsaved = False
+        self._record({"op": "remove", "id": id})
 
     def crop(self, id):
         """The correction's crop at its original size, or None."""
@@ -296,6 +386,58 @@ def create_missing_files(root):
     if is_missing_or_empty(root / "memory.npz"):
         # No model has this version, so the first load() fills it in
         Embeddings("").save(root / "memory.npz")
+
+
+def read_session(root) -> list[dict]:
+    """
+    The changes in the session file. A line that can't be read, such as the
+    last one when the app stopped while writing it, is left out.
+    """
+    path = Path(root) / JOURNAL_NAME
+    if not path.exists():
+        return []
+    changes = []
+    for line in path.read_text("utf-8").splitlines():
+        try:
+            change = json.loads(line)
+            if change["op"] == "add":
+                change["entry"]["id"], change["entry"]["label"]
+            elif change["op"] != "remove" or not change["id"]:
+                raise ValueError(change["op"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        changes.append(change)
+    return changes
+
+
+def apply_changes(entries, vectors, changes, model_version):
+    """Makes the session's changes to {id: entry} and {id: embedding}."""
+    for change in changes:
+        if change["op"] == "add":
+            entry = change["entry"]
+            entries[entry["id"]] = entry
+            vectors.pop(entry["id"], None)
+            vector = decode_vector(change.get("vector"))
+            if vector is not None and change.get("model_version") == model_version:
+                vectors[entry["id"]] = vector
+        else:
+            entries.pop(change["id"], None)
+            vectors.pop(change["id"], None)
+
+
+def encode_vector(vector) -> str:
+    return base64.b64encode(np.asarray(vector, "<f4").tobytes()).decode("ascii")
+
+
+def decode_vector(text):
+    """The embedding, or None if there is none or it can't be read."""
+    if not isinstance(text, str):
+        return None
+    try:
+        vector = np.frombuffer(base64.b64decode(text), "<f4")
+    except ValueError:
+        return None
+    return vector if vector.shape == (EMBEDDING_SIZE,) else None
 
 
 def encode_corrections(entries) -> bytes:
