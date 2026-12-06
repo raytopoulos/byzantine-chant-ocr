@@ -1,7 +1,8 @@
 """
 The app without its window, driven by another program over stdin and stdout.
-It answers one message after another until it is told to stop, so the model and
-the pages stay in memory. See docs/headless-protocol.md.
+It answers one message after another until it is told to stop. Images are loaded
+once and then called by their ids, see image_store. The whole protocol is in
+docs/headless-protocol.md.
 
 Every message, in both directions, is a 12-byte header, then JSON (UTF-8), then
 binary data. Either of the two can be empty. Numbers are little-endian:
@@ -20,10 +21,19 @@ import struct
 import sys
 import traceback
 from enum import IntEnum
+from pathlib import Path
 from typing import NamedTuple
 
 import cv2
 import numpy as np
+
+from image_store import (
+    ImageStore,
+    StoreError,
+    UnknownImage,
+    decode_image,
+    read_image,
+)
 
 PROTOCOL_VERSION = 1
 
@@ -33,6 +43,9 @@ HEADER = struct.Struct("<BBHII")
 MAX_JSON_SIZE = 64 * 1024 * 1024
 MAX_DATA_SIZE = 1024 * 1024 * 1024
 
+# What preprocessing makes of larger images, see util.downsize
+MAX_PAGE_SIZE = 2550 * 3300
+
 
 class Request(IntEnum):
     """From the client. All are below 0x80."""
@@ -40,7 +53,10 @@ class Request(IntEnum):
     HELLO = 0x01
     PING = 0x02
     SHUTDOWN = 0x03
+    LOAD_IMAGE = 0x20
+    REQUEST_IMAGE = 0x21
     PREPROCESS = 0x30
+    RECOGNIZE = 0x31
 
 
 class Response(IntEnum):
@@ -123,15 +139,33 @@ class Session:
     Message and returns the (JSON, data) of the answer, or raises RequestError.
     """
 
-    def __init__(self, app_version):
+    def __init__(self, app_version, data_dir):
         self.app_version = app_version
+        self.data_dir = data_dir
+        self._images = None
+        self.model = None  # (onnx model, metadata, known embeddings)
+        self.memory = None  # CorrectionsMemory, for autofill
+        self.tesseract = None
+        # The last recognized pages, by (id, page area), for the requests that
+        # change them
+        self.pages = {}
         self.running = True
         self.handlers = {
             Request.HELLO: self.hello,
             Request.PING: self.ping,
             Request.SHUTDOWN: self.shutdown,
+            Request.LOAD_IMAGE: self.load_image,
+            Request.REQUEST_IMAGE: self.request_image,
             Request.PREPROCESS: self.preprocess,
+            Request.RECOGNIZE: self.recognize,
         }
+
+    def open_images(self) -> ImageStore:
+        if self._images is None:
+            self._images = ImageStore(self.data_dir)
+        else:
+            self._images.refresh()
+        return self._images
 
     def answer(self, request: Message) -> Message:
         try:
@@ -146,6 +180,10 @@ class Session:
             return Message(Response.OK, request.id, content, data)
         except RequestError as e:
             error = {"code": e.code, "message": str(e)}
+        except UnknownImage as e:
+            error = {"code": "unknown_id", "message": str(e)}
+        except StoreError as e:
+            error = {"code": "storage", "message": str(e)}
         except Exception as e:
             traceback.print_exc()
             error = {"code": "internal", "message": f"{type(e).__name__}: {e}"}
@@ -174,44 +212,453 @@ class Session:
         self.running = False
         return {}, b""
 
+    def load_image(self, request):
+        """Gets one image, or the paths of many files, and returns their ids."""
+        paths = request.json.get("paths")
+        if paths is None:
+            image = decode_image(request.data)
+            if image is None:
+                raise RequestError(
+                    "bad_image", "There are no paths, and the data is not an image"
+                )
+            name = request.json.get("filename")
+            if name is not None and not (isinstance(name, str) and name):
+                raise RequestError("bad_request", "filename must be a text")
+            images = self.open_images()
+            entry, known = images.add(image, name)
+            loaded = {**describe(images, entry), "known": known}
+            return {"images": [loaded], "failed": []}, b""
+
+        if request.data:
+            raise RequestError("bad_request", "Send either paths or an image, not both")
+        if not is_list_of(paths, str):
+            raise RequestError("bad_request", "paths must be a list of file names")
+        page_nums = request.json.get("pages")
+        if page_nums is not None and not is_list_of(page_nums, int):
+            raise RequestError("bad_request", "pages must be a list of page numbers")
+
+        images = self.open_images()
+        loaded, failed = [], []
+        for path in paths:
+            try:
+                # One at a time: the pages of a PDF may not fit in the memory
+                for image, page in read_file(path, page_nums):
+                    entry, known = images.add(image, path, page)
+                    loaded.append({**describe(images, entry), "known": known})
+            except RequestError as e:
+                failed.append({"path": path, "code": e.code, "message": str(e)})
+        return {"images": loaded, "failed": failed}, b""
+
+    def request_image(self, request):
+        """Lists the images there are, or returns the ones with the given ids."""
+        images = self.open_images()
+        if request.json.get("list") is True:
+            return {"images": [describe(images, e) for e in images.available()]}, b""
+
+        versions = read_versions(request.json.get("version", "raw"))
+
+        wanted = []  # (what the answer says about it, path, is the ink white)
+        for id in read_ids(request.json):
+            entry = images.get(id)
+            if "raw" in versions:
+                wanted.append(
+                    (describe_pixels(id, "raw", None, entry), entry["raw"], False)
+                )
+            if "preprocessed" in versions:
+                pages = entry["preprocessed"]
+                if versions == ["preprocessed"]:
+                    pages = preprocessed_pages(entry)
+                for page in pages:
+                    wanted.append((describe_page(id, page), page["image"], True))
+            # An image without a mask is left out: having none is normal
+            if "mask" in versions and has_mask(images, entry):
+                wanted.append(
+                    (describe_pixels(id, "mask", None, entry), entry["mask"], False)
+                )
+        check_size(sum(about["size"] for about, *_ in wanted))
+
+        pixels = []
+        for about, path, is_ink_white in wanted:
+            image = read_saved(images, path, about)
+            pixels.append(cv2.bitwise_not(image) if is_ink_white else image)
+        return join_pixels([about for about, *_ in wanted], pixels)
+
     def preprocess(self, request):
-        """Gets an image file, returns the black-and-white page as pixels."""
+        """Makes the black-and-white pages of some images, and returns them."""
         # Not at the top: it loads the model's libraries, and clients written in
         # Python only need the messages from this file
-        from ocr import preprocess_image_with_transform
+        from ocr import apply_crop, preprocess_image_with_transform
+        from page_mask import apply_page_mask
 
-        options = read_preprocess_options(request.json.get("options", {}))
-        image = decode_image(request.data)
-        binary, transform, angle = preprocess_image_with_transform(image, options)
+        values = request.json.get("options", {})
+        crop = read_crop(values.get("crop") if isinstance(values, dict) else None)
+        if isinstance(values, dict):
+            values = {k: v for k, v in values.items() if k != "crop"}
+        options = read_preprocess_options(values)
+        start = request.json.get("from", "raw")
+        if start not in ("raw", "preprocessed"):
+            raise RequestError("bad_request", "from must be raw or preprocessed")
 
-        height, width = binary.shape
-        content = {
-            "width": width,
-            "height": height,
-            "format": "gray8",
-            "deskew_angle": None if angle is None else float(angle),
-            "transform": transform.tolist(),
+        images = self.open_images()
+        # Nothing is changed if one of them can't be done
+        entries = [images.get(id) for id in read_ids(request.json)]
+        check_size(sum(min(e["width"] * e["height"], MAX_PAGE_SIZE) for e in entries))
+        if start == "preprocessed":
+            for entry in entries:
+                preprocessed_pages(entry)
+        masks = read_masks(request.json.get("masks", []), request.data, entries)
+
+        abouts, pixels = [], []
+        for entry in entries:
+            mask = masks.get(entry["id"])
+            if start == "raw":
+                # In this order in the app too
+                raw = read_saved(images, entry["raw"], entry)
+                source, faint = apply_page_mask(apply_crop(raw, crop), mask)
+                sources = [(None, source, faint, np.eye(3))]
+            else:
+                sources = []
+                for page in entry["preprocessed"]:
+                    # The ink is white in those, and black in a page to be read
+                    source = cv2.bitwise_not(read_saved(images, page["image"], page))
+                    transform = np.array(page["transform"])
+                    source = crop_page(source, transform, crop, entry)
+                    source = ignore_on_page(source, transform, mask)
+                    # Faint strokes can't come back: the page is binary already
+                    sources.append((page["page_area"], source, None, transform))
+
+            pages, angles = [], []
+            for area, source, faint, before in sources:
+                binary, transform, angle = preprocess_image_with_transform(
+                    source, options, faint
+                )
+                pages.append((area, binary, transform @ before))
+                angles.append(None if angle is None else float(angle))
+            images.save_preprocessed(entry["id"], pages, mask)
+            # Their items are not on the new page
+            self.pages = {k: v for k, v in self.pages.items() if k[0] != entry["id"]}
+
+            saved = images.get(entry["id"])["preprocessed"]
+            for page, (_, binary, _), angle in zip(saved, pages, angles):
+                abouts.append(
+                    {**describe_page(entry["id"], page), "deskew_angle": angle}
+                )
+                pixels.append(cv2.bitwise_not(binary))
+        return join_pixels(abouts, pixels)
+
+    def recognize(self, request):
+        """Finds the signs on preprocessed pages, and tells what they are."""
+        import autofill
+        import lyrics
+        from analysis_models import PageAnalysis
+        from ocr import analyse_page, recognize_page
+
+        use_lyrics = read_flag(request.json, "lyrics")
+        use_memory = read_flag(request.json, "autofill")
+        images = self.open_images()
+        entries = [images.get(id) for id in read_ids(request.json)]
+        for entry in entries:
+            preprocessed_pages(entry)
+        reader = self.load_tesseract() if use_lyrics else None
+        model, metadata, _ = self.load_model()
+        memory = self.open_memory() if use_memory else None
+
+        pages = []
+        for entry in entries:
+            for saved in entry["preprocessed"]:
+                page = PageAnalysis()
+                page.image_id = entry["id"]
+                page.page_area = saved["page_area"]
+                page.original_page_num = entry["page"]
+                page.transform = np.array(saved["transform"])
+                page.source_shape = (entry["height"], entry["width"])
+                analyse_page(page, read_saved(images, saved["image"], saved))
+                recognize_page(page, model, metadata)
+                page.recognized = True
+                pages.append(page)
+
+        autofill.refresh(pages, memory)
+        if reader is not None:
+            syllables = [(p, boxes) for p in pages for boxes in lyrics.update(p)]
+            for (page, boxes), readings in zip(
+                syllables, lyrics.read(syllables, reader)
+            ):
+                page.lyric_readings[boxes] = readings
+            for page in pages:
+                lyrics.update(page)
+
+        for page in pages:
+            self.pages[page.image_id, page.page_area] = page
+        return {"pages": [describe_recognized(page) for page in pages]}, b""
+
+    def load_model(self):
+        """The latest model, downloaded the first time."""
+        if self.model is None:
+            from model import load_onnx_model
+            from model_downloader import download_latest_model
+            from model_metadata import load_metadata
+
+            folder = Path(self.data_dir) / "models" / "latest"
+            model_path = folder / "current_model.onnx"
+            metadata_path = folder / "metadata.json"
+            try:
+                if not model_path.exists() or not metadata_path.exists():
+                    print("Downloading the model…", file=sys.stderr)
+                    download_latest_model(folder)
+                self.model = (
+                    load_onnx_model(str(model_path)),
+                    load_metadata(str(metadata_path)),
+                    folder / "reference.npz",
+                )
+            except Exception as e:
+                raise RequestError("model", f"The model can't be loaded: {e}")
+        return self.model
+
+    def open_memory(self):
+        from corrections_memory import CorrectionsMemory
+
+        model, metadata, reference = self.load_model()
+        try:
+            if self.memory is None:
+                self.memory = CorrectionsMemory(
+                    self.open_images(), model, metadata.model_version, reference
+                )
+            else:
+                self.memory.load()  # the app may have saved corrections since
+        except StoreError:
+            raise
+        except Exception as e:
+            raise RequestError("memory", f"The corrections can't be used: {e}")
+        return self.memory
+
+    def load_tesseract(self):
+        from tesseract import TesseractMissing, load_tesseract
+
+        if self.tesseract is None:
+            try:
+                self.tesseract = load_tesseract()
+            except TesseractMissing as e:
+                raise RequestError("no_tesseract", str(e))
+        return self.tesseract
+
+
+# ---- answers about pages ---------------------------------------------------
+
+
+def describe_recognized(page) -> dict:
+    """A page as RECOGNIZE returns it: its lines, and its items."""
+    from page_edits import REASON_MEMORY, REASON_USER
+
+    segmentation = page.segmentation
+    items = []
+    for match in page.matches:
+        r = match.bounding_rect
+        item = {
+            "item": len(items),
+            "box": [int(r.x), int(r.y), int(r.w), int(r.h)],
+            "kind": "ignored" if match.user_ignored else "sign",
+            "label": match.label,
+            "confidence": round(float(match.confidence), 4),
+            "set_by": "model",
+            "line": match.line,
+            "predicted": None,
         }
-        # The ink is white in the app; everyone else expects it to be black
-        return content, cv2.bitwise_not(binary).tobytes()
+        if match.predicted_label is not None:
+            item["predicted"] = {
+                "label": match.predicted_label,
+                "confidence": round(float(match.predicted_confidence), 4),
+            }
+        if match.user_set:
+            item["set_by"] = "user"
+        elif match.memory_similarity is not None:
+            item["set_by"] = "memory"
+            item["similarity"] = round(float(match.memory_similarity), 4)
+        items.append(item)
+
+    regions = {}
+    for rect, reason in page.removed_regions:
+        reasons = regions.setdefault(tuple(int(v) for v in rect), [])
+        if reason not in reasons:
+            reasons.append(reason)
+    for box, reasons in regions.items():
+        item = {
+            "item": len(items),
+            "box": list(box),
+            "kind": "lyric",
+            "set_by": (
+                "user"
+                if REASON_USER in reasons
+                else "memory" if REASON_MEMORY in reasons else "model"
+            ),
+            "reasons": reasons,
+        }
+        reading = page.lyrics.get(box)
+        if reading is not None:
+            item["text"] = reading.text
+            item["confidence"] = round(float(reading.confidence), 4)
+            if reading.initial is not None:
+                item["initial"] = {
+                    name: vote and {"text": vote[0], "confidence": round(vote[1], 4)}
+                    for name, vote in (
+                        ("greek", reading.initial.greek),
+                        ("english", reading.initial.english),
+                    )
+                }
+        items.append(item)
+
+    return {
+        "id": page.image_id,
+        "page_area": page.page_area,
+        "width": int(page.preprocessed_image.shape[1]),
+        "height": int(page.preprocessed_image.shape[0]),
+        "baselines": [int(y) for y in segmentation.baselines or []],
+        "textlines": [int(y) for y in segmentation.textlines or []],
+        "items": items,
+    }
+
+
+# ---- answers about images --------------------------------------------------
+
+
+def describe(images, entry) -> dict:
+    return {
+        "id": entry["id"],
+        "filename": entry["filename"],
+        "path": entry["path"],
+        "page": entry["page"],
+        "width": entry["width"],
+        "height": entry["height"],
+        "preprocessed": bool(entry["preprocessed"])
+        and all(images.exists(page["image"]) for page in entry["preprocessed"]),
+        "mask": has_mask(images, entry),
+    }
+
+
+def has_mask(images, entry) -> bool:
+    return entry["mask"] is not None and images.exists(entry["mask"])
+
+
+def describe_pixels(id, version, page_area, size) -> dict:
+    width, height = size["width"], size["height"]
+    return {
+        "id": id,
+        "version": version,
+        "page_area": page_area,
+        "width": width,
+        "height": height,
+        "format": "gray8",
+        "size": width * height,
+    }
+
+
+def describe_page(id, page) -> dict:
+    about = describe_pixels(id, "preprocessed", page["page_area"], page)
+    about["transform"] = page["transform"]
+    return about
+
+
+def join_pixels(abouts, pixels):
+    """The answer with many images: their pixels, one after another."""
+    offset = 0
+    for about in abouts:
+        about["offset"] = offset
+        offset += about["size"]
+    return {"images": abouts}, b"".join(image.tobytes() for image in pixels)
+
+
+def check_size(size):
+    if size > MAX_DATA_SIZE:
+        raise RequestError("too_large", "Too many images for one answer")
+
+
+def preprocessed_pages(entry) -> list[dict]:
+    if not entry["preprocessed"]:
+        raise RequestError(
+            "not_preprocessed", f"Image {entry['id']} has not been preprocessed"
+        )
+    return entry["preprocessed"]
+
+
+def read_saved(images, path, size):
+    """Reads an image of the store, which the user may have deleted or changed."""
+    image = images.read(path)
+    if image is None or image.shape != (size["height"], size["width"]):
+        raise RequestError("missing_file", f"{path} is missing or was changed")
+    return image
 
 
 # ---- what comes with a request ---------------------------------------------
 
 
-def decode_image(data):
-    """Reads the contents of an image file as greyscale."""
-    image = None
-    if data:
-        try:
-            image = cv2.imdecode(
-                np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_GRAYSCALE
-            )
-        except cv2.error as e:  # too large, for example
-            raise RequestError("bad_image", f"The image can't be read: {e}")
-    if image is None:
-        raise RequestError("bad_image", "The data is not an image that can be read")
-    return image
+def read_file(path, page_nums):
+    """Yields (image, page number) for a file. Only PDFs have page numbers."""
+    if not Path(path).is_absolute():
+        # The client and the app may be in different folders
+        raise RequestError("bad_path", "The path is not absolute")
+    if not Path(path).is_file():
+        raise RequestError("bad_path", "There is no such file")
+
+    if not path.lower().endswith(".pdf"):
+        image = read_image(path)
+        if image is None:
+            raise RequestError("bad_image", "The file is not an image that can be read")
+        yield image, None
+        return
+
+    import pymupdf
+
+    from ocr import render_pdf_page
+
+    try:
+        doc = pymupdf.open(path)
+        count = len(doc)
+    except Exception as e:
+        raise RequestError("bad_image", f"The PDF can't be read: {e}")
+    with doc:
+        if page_nums is None:
+            page_nums = range(1, count + 1)
+        outside = [n for n in page_nums if not 1 <= n <= count]
+        if outside:
+            raise RequestError("bad_page", f"The PDF has {count} pages, not {outside}")
+        for number in page_nums:
+            yield render_pdf_page(doc, number - 1), number
+
+
+VERSIONS = ("raw", "preprocessed", "mask")
+
+
+def read_versions(value) -> list[str]:
+    """A version, or a list of them. "both" is raw and preprocessed."""
+    if value == "both":
+        value = ["raw", "preprocessed"]
+    if isinstance(value, str):
+        value = [value]
+    if not (is_list_of(value, str) and value and set(value) <= set(VERSIONS)):
+        raise RequestError(
+            "bad_request",
+            "version must be raw, preprocessed, mask, both, or a list of them",
+        )
+    return list(dict.fromkeys(value))
+
+
+def read_flag(content, name) -> bool:
+    value = content.get(name, False)
+    if not isinstance(value, bool):
+        raise RequestError("bad_request", f"{name} must be true or false")
+    return value
+
+
+def read_ids(content) -> list[int]:
+    ids = content.get("ids")
+    if not is_list_of(ids, int) or not ids:
+        raise RequestError("bad_request", "ids must be a list of numbers")
+    return list(dict.fromkeys(ids))  # each only once
+
+
+def is_list_of(values, type) -> bool:
+    return isinstance(values, list) and all(
+        isinstance(v, type) and not isinstance(v, bool) for v in values
+    )
 
 
 def read_preprocess_options(values):
@@ -255,6 +702,107 @@ def read_preprocess_options(values):
     return options
 
 
+def read_crop(value):
+    """[left, top, right, bottom] as fractions of the raw image, or None."""
+    if value is None:
+        return None
+    if not (
+        isinstance(value, list)
+        and len(value) == 4
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value)
+    ):
+        raise RequestError("bad_options", "crop must be [left, top, right, bottom]")
+    left, top, right, bottom = value
+    if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+        raise RequestError(
+            "bad_options", "crop must be fractions from 0 to 1, left before right"
+        )
+    return tuple(float(v) for v in value)
+
+
+def crop_page(page, transform, crop, raw_size):
+    """
+    Like ocr.apply_crop, on a page that was preprocessed before: the crop box is
+    on the raw image, so it is turned as the page was. Outside it is paper.
+    """
+    if crop is None:
+        return page
+    width, height = raw_size["width"], raw_size["height"]
+    left, top, right, bottom = crop
+    inside = np.zeros((height, width), np.uint8)
+    x0, x1 = int(round(left * width)), int(round(right * width))
+    y0, y1 = int(round(top * height)), int(round(bottom * height))
+    inside[y0:y1, x0:x1] = 255
+    inside = cv2.warpAffine(
+        inside,
+        transform[:2],
+        (page.shape[1], page.shape[0]),
+        flags=cv2.INTER_NEAREST,
+    )
+    page = page.copy()
+    page[inside == 0] = 255
+    return page
+
+
+def read_masks(about, data, entries) -> dict:
+    """
+    The masks sent with PREPROCESS, by id, at the size of their raw images.
+    `about` is the list of {id, offset, size} in the JSON.
+    """
+    from page_mask import MASK_IGNORE, fit_mask
+
+    sizes = {entry["id"]: (entry["height"], entry["width"]) for entry in entries}
+    if not isinstance(about, list):
+        raise RequestError("bad_mask", "masks must be a list")
+    masks = {}
+    for item in about:
+        if not (
+            isinstance(item, dict)
+            and is_list_of([item.get(k) for k in ("id", "offset", "size")], int)
+        ):
+            raise RequestError("bad_mask", "Each mask needs an id, offset and size")
+        id, offset, size = item["id"], item["offset"], item["size"]
+        if id not in sizes:
+            raise RequestError("bad_mask", f"Image {id} is not in ids")
+        if id in masks:
+            raise RequestError("bad_mask", f"There are two masks for image {id}")
+        if offset < 0 or size <= 0 or offset + size > len(data):
+            raise RequestError("bad_mask", f"The mask of image {id} is not in the data")
+
+        mask = None
+        try:
+            mask = cv2.imdecode(
+                np.frombuffer(data, np.uint8, size, offset), cv2.IMREAD_UNCHANGED
+            )
+        except cv2.error:
+            pass
+        if mask is None or mask.ndim != 2 or mask.dtype != np.uint8:
+            raise RequestError(
+                "bad_mask", f"The mask of image {id} is not a greyscale 8-bit PNG"
+            )
+        if mask.max() > MASK_IGNORE:
+            raise RequestError(
+                "bad_mask", f"The mask of image {id} has values other than 0, 1, 2"
+            )
+        masks[id] = fit_mask(mask, sizes[id])
+    return masks
+
+
+def ignore_on_page(page, transform, mask):
+    """Makes the ignored areas of a mask on the raw image paper on a page."""
+    from page_mask import MASK_IGNORE
+
+    if mask is None:
+        return page
+    ignore = (mask == MASK_IGNORE).astype(np.uint8)
+    ignore = cv2.warpAffine(
+        ignore, transform[:2], (page.shape[1], page.shape[0]), flags=cv2.INTER_NEAREST
+    )
+    page = page.copy()
+    page[ignore > 0] = 255
+    return page
+
+
 def is_bool(value):
     return isinstance(value, bool)
 
@@ -279,7 +827,7 @@ def serve(session: Session, requests, responses) -> int:
     return 0
 
 
-def run(app_version) -> int:
+def run(app_version, data_dir) -> int:
     if sys.stdin is None or sys.stdin.isatty():
         print(
             "Without an input file (-i), --headless is for other programs, which "
@@ -289,8 +837,14 @@ def run(app_version) -> int:
         return 1
 
     requests, responses = take_over_stdio()
+    session = Session(app_version, data_dir)
     try:
-        return serve(Session(app_version), requests, responses)
+        session.open_images()
+    except (StoreError, OSError) as e:
+        # The requests that need them will say so too
+        print(f"The images can't be used: {e}", file=sys.stderr)
+    try:
+        return serve(session, requests, responses)
     except OSError as e:
         # The client is gone, so nobody is waiting for the answer
         print(f"The connection was lost: {e}", file=sys.stderr)

@@ -2,8 +2,10 @@
 Test menu for the headless mode
 
 Starts the app with --headless, as an external program would, and has a button
-for each message. The log shows what goes through the pipes. An opened image is
-shown next to the preprocessed one that the app sends back.
+for each message. The log shows what goes through the pipes. The list has the
+images the app knows; the requested ones are shown for the one that is selected.
+
+This uses the same data folder as the app itself.
 See docs/headless-protocol.md.
 
 Usage: python test_headless_io.py
@@ -15,17 +17,31 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QProcess, Qt
-from PySide6.QtGui import QFontDatabase, QImage, QImageReader, QPainter, QPixmap
+from PySide6.QtCore import QBuffer, QPointF, QProcess, QRectF, Qt
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QFontDatabase,
+    QImage,
+    QPainter,
+    QPen,
+    QPixmap,
+    QTransform,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
+    QGraphicsItem,
     QGraphicsScene,
     QGraphicsView,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
@@ -46,8 +62,83 @@ from headless import (
     write_message,
 )
 
+# Mask values (see src/page_mask.py), and how they are shown
+BRUSHES = {"faint": 1, "ignore": 2, "erase": 0}
+BRUSH_COLORS = {1: QColor(30, 120, 255, 110), 2: QColor(255, 40, 40, 110)}
+
+# What the version box asks for: the mask always comes with the raw image, to
+# paint on
+VERSIONS = {
+    "both": ["raw", "preprocessed", "mask"],
+    "raw": ["raw", "mask"],
+    "preprocessed": "preprocessed",
+}
+
+# The colours of the boxes, as in the app (src/detection_viewer.py)
+HIGH_CONFIDENCE = 0.9
+COLOR_HIGH = QColor(0, 160, 60)
+COLOR_KEPT = QColor(230, 130, 0)
+COLOR_IGNORED = QColor(200, 0, 170)
+COLOR_USER = QColor(20, 90, 255)
+COLOR_MEMORY = QColor(0, 150, 190)
+COLOR_UNCLASSIFIED = QColor(140, 140, 140)
+COLOR_REMOVED = QColor(230, 20, 20)
+COLOR_REMOVED_FILL = QColor(230, 20, 20, 55)
+COLOR_BASELINE = QColor(40, 110, 230, 140)
+COLOR_TEXTLINE = QColor(0, 150, 150, 160)
+
+# Longer JSON is cut short in the log: a recognized page has thousands of lines
+LOG_JSON_LENGTH = 1500
+
 PING_JSON = {"text": "Άξιον εστί"}
 PING_DATA = bytes(range(256))  # every byte value, to see that none is changed
+
+
+def cosmetic_pen(color, width, style=Qt.PenStyle.SolidLine):
+    """A line as wide on the screen at any zoom."""
+    pen = QPen(color, width, style)
+    pen.setCosmetic(True)
+    return pen
+
+
+def item_style(item, min_confidence):
+    """The colour, line and caption of a sign, as the app has them."""
+    if item["kind"] == "ignored":
+        return COLOR_UNCLASSIFIED, Qt.PenStyle.DotLine, "ignored"
+    if item["label"] is None:
+        return COLOR_UNCLASSIFIED, Qt.PenStyle.DotLine, "unclassified"
+    caption = f"{item['label']} {item['confidence']:.0%}"
+    if item["set_by"] == "user":
+        return COLOR_USER, Qt.PenStyle.SolidLine, f"{item['label']} ✓"
+    if item["set_by"] == "memory":
+        return COLOR_MEMORY, Qt.PenStyle.SolidLine, f"{item['label']} (memory)"
+    # The notes only use signs above the minimum confidence
+    if item["confidence"] <= min_confidence:
+        return COLOR_IGNORED, Qt.PenStyle.DashLine, caption
+    if item["confidence"] >= HIGH_CONFIDENCE:
+        return COLOR_HIGH, Qt.PenStyle.SolidLine, caption
+    return COLOR_KEPT, Qt.PenStyle.SolidLine, caption
+
+
+def show_mask(mask):
+    """The colours of a mask, transparent where it is 0."""
+    shown = QImage(mask)  # the same bytes, read as colour numbers
+    shown.reinterpretAsFormat(QImage.Format.Format_Indexed8)
+    colors = [QColor(0, 0, 0, 0).rgba()] * 256
+    for value, color in BRUSH_COLORS.items():
+        colors[value] = color.rgba()
+    shown.setColorTable(colors)
+    return shown.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+
+
+def encode_png(image):
+    buffer = QBuffer()
+    buffer.open(QBuffer.OpenModeFlag.WriteOnly)
+    image.save(buffer, "PNG")
+    return buffer.data().data()
+
+
+IMAGE_FILES = "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"
 
 
 def app_command():
@@ -67,15 +158,120 @@ class ImageView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.zoomed = False
+        self.overlay = None
+        # Called with the point in the image and whether the stroke starts;
+        # while it is set, dragging paints instead of moving
+        self.on_paint = None
 
-    def show_image(self, image):
-        """None clears it."""
+    def set_painting(self, on_paint):
+        self.on_paint = on_paint
+        self.setDragMode(
+            QGraphicsView.DragMode.NoDrag
+            if on_paint
+            else QGraphicsView.DragMode.ScrollHandDrag
+        )
+
+    def set_overlay(self, image):
+        """Shows a transparent image on top, or none."""
+        if image is None:
+            if self.overlay is not None:
+                self.scene().removeItem(self.overlay)
+                self.overlay = None
+            return
+        if self.overlay is None:
+            self.overlay = self.scene().addPixmap(QPixmap())
+            self.overlay.setZValue(1)
+        self.overlay.setPixmap(QPixmap.fromImage(image))
+
+    def mousePressEvent(self, event):
+        if self.on_paint and event.button() == Qt.MouseButton.LeftButton:
+            self.on_paint(self.mapToScene(event.position().toPoint()), True)
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.on_paint and event.buttons() & Qt.MouseButton.LeftButton:
+            self.on_paint(self.mapToScene(event.position().toPoint()), False)
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.on_paint and event.button() == Qt.MouseButton.LeftButton:
+            self.on_paint(None, False)
+        else:
+            super().mouseReleaseEvent(event)
+
+    def show_images(self, images) -> list[float]:
+        """
+        Side by side: a two-page spread has two. An empty list clears it.
+        Returns where each one starts.
+        """
         self.scene().clear()
-        if image is not None:
+        self.overlay = None
+        x, starts = 0, []
+        for image in images:
             item = self.scene().addPixmap(QPixmap.fromImage(image))
             item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
-            self.scene().setSceneRect(item.boundingRect())
+            item.setX(x)
+            starts.append(x)
+            x += image.width() + 40
+        self.scene().setSceneRect(self.scene().itemsBoundingRect())
         self.fit()
+        return starts
+
+    def draw_page(self, page, x, min_confidence, lines, unclassified):
+        """The items of a page from RECOGNIZE, coloured as in the app."""
+        scene = self.scene()
+        if lines:
+            for ys, color in (
+                (page["baselines"], COLOR_BASELINE),
+                (page["textlines"], COLOR_TEXTLINE),
+            ):
+                pen = cosmetic_pen(color, 1, Qt.PenStyle.DashLine)
+                for y in ys:
+                    scene.addLine(x, y, x + page["width"], y, pen)
+
+        for item in page["items"]:
+            bx, by, w, h = item["box"]
+            if item["kind"] == "lyric":
+                # The region text removal filled reaches to x + w, y + h
+                box = scene.addRect(
+                    QRectF(x + bx, by, w + 1, h + 1),
+                    cosmetic_pen(COLOR_REMOVED, 1.5),
+                    QBrush(COLOR_REMOVED_FILL),
+                )
+                tooltip = f"#{item['item']} removed: " + ", ".join(item["reasons"])
+                if "text" in item:
+                    caption = f"{item['text']} {item['confidence']:.0%}"
+                    tooltip += f"\ntext: {caption}"
+                    self.draw_caption(x + bx, by, caption, COLOR_REMOVED)
+                box.setToolTip(tooltip)
+                continue
+
+            if item["label"] is None and item["kind"] == "sign" and not unclassified:
+                continue
+            color, style, caption = item_style(item, min_confidence)
+            box = scene.addRect(QRectF(x + bx, by, w, h), cosmetic_pen(color, 2, style))
+            tooltip = f"#{item['item']} {caption}, line {item['line']}"
+            if item.get("similarity") is not None:
+                tooltip += f"\nlooks {item['similarity']:.2f} like a correction"
+            box.setToolTip(tooltip)
+            if item["label"] is not None:
+                self.draw_caption(x + bx, by, caption, color).setToolTip(tooltip)
+
+    def draw_caption(self, x, y, caption, color):
+        """Writes a label above a box, the same size at any zoom."""
+        text = self.scene().addSimpleText(caption)
+        font = QFont()
+        font.setPointSize(7)
+        text.setFont(font)
+        text.setBrush(QBrush(color))
+        text.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        # In screen pixels, because of the flag: above the box
+        text.setTransform(QTransform.fromTranslate(0, -text.boundingRect().height()))
+        text.setPos(x, y)
+        text.setZValue(2)
+        return text
 
     def fit(self):
         self.zoomed = False
@@ -95,25 +291,21 @@ class ImageView(QGraphicsView):
         self.fit()
 
 
-def read_image(data):
-    """Like QImage.fromData, but turns photos the right way up, as the app does."""
-    buffer = QBuffer()
-    buffer.setData(data)
-    buffer.open(QBuffer.OpenModeFlag.ReadOnly)
-    reader = QImageReader(buffer)
-    reader.setAutoTransform(True)
-    return reader.read()
-
-
 class TestMenu(QWidget):
     __test__ = False  # not for pytest
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Headless test menu")
-        self.resize(1100, 850)
+        self.resize(1300, 900)
 
-        self.image_data = None  # the contents of the opened file
+        # What the app sent: (id, version) -> [(description, QImage)]
+        self.images = {}
+        # Painted here: id -> [mask, one byte per pixel; what is shown of it]
+        self.masks = {}
+        # From RECOGNIZE: (id, page area) -> page with its items
+        self.recognized = {}
+        self.last_point = None
 
         self.next_id = 1
         self.sent = {}  # id -> (request, when)
@@ -138,10 +330,82 @@ class TestMenu(QWidget):
         self.btnShutdown.clicked.connect(lambda: self.send(Request.SHUTDOWN))
         self.lblStatus = QLabel()
 
-        self.btnOpen = QPushButton("Open image…")
-        self.btnOpen.clicked.connect(self.choose_image)
-        self.btnPreprocess = QPushButton("Preprocess")
+        self.btnLoadPaths = QPushButton("Load files…")
+        self.btnLoadPaths.setToolTip("Sends only the paths, of any number of files")
+        self.btnLoadPaths.clicked.connect(self.load_paths)
+        self.btnLoadData = QPushButton("Load image data…")
+        self.btnLoadData.setToolTip(
+            "Sends the contents of one file without its name, like an image that "
+            "isn't a file"
+        )
+        self.btnLoadData.clicked.connect(self.load_data)
+        self.btnList = QPushButton("List images")
+        self.btnList.clicked.connect(self.request_list)
+
+        self.cmbVersion = QComboBox()
+        self.cmbVersion.addItems(["both", "raw", "preprocessed"])
+        self.btnRequest = QPushButton("Request selected")
+        self.btnRequest.clicked.connect(self.request_images)
+
+        self.cmbFrom = QComboBox()
+        self.cmbFrom.addItems(["raw", "preprocessed"])
+        self.btnPreprocess = QPushButton("Preprocess selected")
         self.btnPreprocess.clicked.connect(self.send_preprocess)
+
+        self.btnRecognize = QPushButton("Recognize selected")
+        self.btnRecognize.clicked.connect(self.send_recognize)
+        self.chkLyrics = QCheckBox("Lyrics with Tesseract")
+        self.chkAutofill = QCheckBox("Autofill from memory")
+        self.chkBoxes = QCheckBox("Show boxes")
+        self.chkBoxes.setChecked(True)
+        self.chkLines = QCheckBox("Lines")
+        self.chkUnclassified = QCheckBox("Unclassified")
+        self.chkUnclassified.setToolTip("Shapes the model was not asked about")
+        self.spnMinConfidence = QDoubleSpinBox()
+        self.spnMinConfidence.setRange(0, 1)
+        self.spnMinConfidence.setSingleStep(0.05)
+        self.spnMinConfidence.setValue(0.7)  # InterpretationOptions
+        self.spnMinConfidence.setToolTip(
+            "Signs at or below this are ignored in the notes. Only the colours "
+            "change: the client decides this, without asking the app."
+        )
+        for signal in (
+            self.chkBoxes.toggled,
+            self.chkLines.toggled,
+            self.chkUnclassified.toggled,
+            self.spnMinConfidence.valueChanged,
+        ):
+            signal.connect(self.show_current)
+        self.lblLegend = QLabel(
+            " ".join(
+                f'<span style="color:{color.name()}">■</span> {name}'
+                for color, name in (
+                    (COLOR_HIGH, f"≥{HIGH_CONFIDENCE:.0%}"),
+                    (COLOR_KEPT, "kept"),
+                    (COLOR_IGNORED, "ignored"),
+                    (COLOR_USER, "set by you"),
+                    (COLOR_MEMORY, "from memory"),
+                    (COLOR_REMOVED, "removed as text"),
+                )
+            )
+        )
+
+        self.cmbBrush = QComboBox()
+        self.cmbBrush.addItems(["no brush", *BRUSHES])
+        self.cmbBrush.setToolTip("Paints on the raw image, once it was requested")
+        self.cmbBrush.currentTextChanged.connect(self.on_brush_changed)
+        self.spnBrush = QSpinBox()
+        self.spnBrush.setRange(2, 300)
+        self.spnBrush.setValue(40)
+        self.btnClearMask = QPushButton("Clear mask")
+        self.btnClearMask.clicked.connect(self.clear_mask)
+        self.chkLive = QCheckBox("Preprocess after each stroke")
+        self.chkLive.setChecked(True)
+
+        self.lstImages = QListWidget()
+        self.lstImages.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.lstImages.itemSelectionChanged.connect(self.update_status)
+        self.lstImages.currentItemChanged.connect(self.show_current)
 
         # The same options as in the app's own menu
         self.chkDeskew = QCheckBox("Deskew")
@@ -152,13 +416,21 @@ class TestMenu(QWidget):
         self.cmbDespeckle = QComboBox()
         self.cmbDespeckle.addItems(["3", "5", "7", "9"])
         self.chkClose = QCheckBox("Close Holes")
+        # In percent of the raw image, like the crop box in the app
+        self.chkCrop = QCheckBox("Crop %")
+        self.spnCrop = []
+        for value in (5, 5, 95, 95):
+            spin = QSpinBox()
+            spin.setRange(0, 100)
+            spin.setValue(value)
+            self.spnCrop.append(spin)
         self.spnClose = QSpinBox()
         self.spnClose.setRange(2, 99)
 
-        self.sentView = ImageView()
-        self.receivedView = ImageView()
-        self.lblSent = QLabel("No image")
-        self.lblReceived = QLabel()
+        self.rawView = ImageView()
+        self.preprocessedView = ImageView()
+        self.lblRaw = QLabel()
+        self.lblPreprocessed = QLabel()
 
         self.txtLog = QPlainTextEdit()
         self.txtLog.setReadOnly(True)
@@ -172,8 +444,18 @@ class TestMenu(QWidget):
         buttons.addStretch()
         buttons.addWidget(self.lblStatus)
 
+        loading = QHBoxLayout()
+        for widget in (self.btnLoadPaths, self.btnLoadData, self.btnList):
+            loading.addWidget(widget)
+        loading.addSpacing(16)
+        loading.addWidget(QLabel("version"))
+        loading.addWidget(self.cmbVersion)
+        loading.addWidget(self.btnRequest)
+        loading.addStretch()
+
         options = QHBoxLayout()
-        options.addWidget(self.btnOpen)
+        options.addWidget(QLabel("from"))
+        options.addWidget(self.cmbFrom)
         for checkbox, label, value in (
             (self.chkDeskew, "max deg", self.spnDeskew),
             (self.chkDespeckle, "k-size", self.cmbDespeckle),
@@ -184,13 +466,40 @@ class TestMenu(QWidget):
             options.addWidget(QLabel(label))
             options.addWidget(value)
         options.addSpacing(16)
+        options.addWidget(self.chkCrop)
+        for spin, name in zip(self.spnCrop, ("L", "T", "R", "B")):
+            options.addWidget(QLabel(name))
+            options.addWidget(spin)
+        options.addSpacing(16)
         options.addWidget(self.btnPreprocess)
         options.addStretch()
 
+        brushes = QHBoxLayout()
+        brushes.addWidget(self.cmbBrush)
+        brushes.addWidget(QLabel("size"))
+        brushes.addWidget(self.spnBrush)
+        brushes.addWidget(self.btnClearMask)
+        brushes.addWidget(self.chkLive)
+        brushes.addStretch()
+
+        recognizing = QHBoxLayout()
+        for widget in (self.btnRecognize, self.chkLyrics, self.chkAutofill):
+            recognizing.addWidget(widget)
+        recognizing.addSpacing(16)
+        recognizing.addWidget(self.chkBoxes)
+        recognizing.addWidget(self.chkLines)
+        recognizing.addWidget(self.chkUnclassified)
+        recognizing.addWidget(QLabel("min confidence"))
+        recognizing.addWidget(self.spnMinConfidence)
+        recognizing.addSpacing(16)
+        recognizing.addWidget(self.lblLegend)
+        recognizing.addStretch()
+
         images = QSplitter()
+        images.addWidget(self.lstImages)
         for label, view in (
-            (self.lblSent, self.sentView),
-            (self.lblReceived, self.receivedView),
+            (self.lblRaw, self.rawView),
+            (self.lblPreprocessed, self.preprocessedView),
         ):
             side = QWidget()
             column = QVBoxLayout(side)
@@ -198,7 +507,7 @@ class TestMenu(QWidget):
             column.addWidget(label)
             column.addWidget(view, 1)
             images.addWidget(side)
-        images.setSizes([1, 1])
+        images.setSizes([300, 500, 500])
 
         parts = QSplitter(Qt.Orientation.Vertical)
         parts.addWidget(images)
@@ -207,10 +516,14 @@ class TestMenu(QWidget):
 
         layout = QVBoxLayout(self)
         layout.addLayout(buttons)
+        layout.addLayout(loading)
         layout.addLayout(options)
+        layout.addLayout(brushes)
+        layout.addLayout(recognizing)
         layout.addWidget(parts, 1)
 
         self.start_app()
+        self.request_list()
 
     # ---- the app -------------------------------------------------------
 
@@ -232,19 +545,15 @@ class TestMenu(QWidget):
         )
         self.btnShutdown.setEnabled(running)
 
-        # One at a time, so that the two images always belong together
-        waiting = any(
-            request == Request.PREPROCESS for request, _ in self.sent.values()
-        )
-        self.btnOpen.setEnabled(not waiting)
-        self.btnPreprocess.setEnabled(not waiting and self.image_data is not None)
+        selected = bool(self.lstImages.selectedItems())
+        self.btnRequest.setEnabled(selected)
+        self.btnPreprocess.setEnabled(selected)
+        self.btnRecognize.setEnabled(selected)
 
     def on_finished(self, exit_code, _):
         self.log(f"the app stopped with exit code {exit_code}")
         for request, _ in self.sent.values():
             self.log(f"no answer to {request.name}")
-            if request == Request.PREPROCESS:
-                self.lblReceived.setText("The app stopped without an answer")
         self.sent.clear()
         self.update_status()
 
@@ -292,41 +601,61 @@ class TestMenu(QWidget):
         if request == Request.PING and answer.type == Response.OK:
             same = answer.json == PING_JSON and answer.data == PING_DATA
             self.log("  came back unchanged" if same else "  CAME BACK DIFFERENT")
-        elif request == Request.PREPROCESS:
-            self.on_preprocessed(answer)
-        self.update_status()
+        elif request == Request.LOAD_IMAGE and answer.type == Response.OK:
+            self.on_loaded(answer)
+        elif request == Request.REQUEST_IMAGE and answer.type == Response.OK:
+            if answer.data:
+                self.on_images(answer)
+            else:
+                self.on_list(answer)
+        elif request == Request.RECOGNIZE and answer.type == Response.OK:
+            for page in answer.json["pages"]:
+                self.recognized[page["id"], page["page_area"]] = page
+            self.show_current()
+        elif request == Request.PREPROCESS and answer.type == Response.OK:
+            # Those items were on the old pages
+            done = {about["id"] for about in answer.json["images"]}
+            self.recognized = {
+                key: page for key, page in self.recognized.items() if key[0] not in done
+            }
+            self.on_images(answer)
+            self.request_list()  # now they have a preprocessed version
 
-    # ---- preprocessing -------------------------------------------------
+    # ---- images --------------------------------------------------------
 
-    def choose_image(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Open image",
-            "",
-            "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp)",
+    def load_paths(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Load files", "", f"Images and PDFs ({IMAGE_FILES} *.pdf)"
         )
-        if path:
-            self.open_image(path)
+        if paths:
+            self.send(Request.LOAD_IMAGE, {"paths": paths})
 
-    def open_image(self, path):
+    def load_data(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load image data", "", f"Images ({IMAGE_FILES})"
+        )
+        if not path:
+            return
         try:
             data = Path(path).read_bytes()
         except OSError as e:
             self.log(f"can't open the image: {e}")
             return
-        image = read_image(data)
-        if image.isNull():
-            self.log(f"not an image that can be shown: {path}")
-            return
+        self.send(Request.LOAD_IMAGE, {}, data)
 
-        self.image_data = data
-        self.sentView.show_image(image)
-        self.lblSent.setText(f"{Path(path).name}, {image.width()} × {image.height()}")
-        self.receivedView.show_image(None)
-        self.lblReceived.setText("Not preprocessed yet")
-        self.update_status()
+    def request_list(self):
+        self.send(Request.REQUEST_IMAGE, {"list": True})
 
-    def send_preprocess(self):
+    def request_images(self):
+        self.send(
+            Request.REQUEST_IMAGE,
+            {
+                "ids": self.selected_ids(),
+                "version": VERSIONS[self.cmbVersion.currentText()],
+            },
+        )
+
+    def send_preprocess(self, ids=None):
         options = {
             "deskew": self.chkDeskew.isChecked(),
             "deskew_max_angle": self.spnDeskew.value(),
@@ -335,25 +664,193 @@ class TestMenu(QWidget):
             "close": self.chkClose.isChecked(),
             "close_size": self.spnClose.value(),
         }
-        self.lblReceived.setText("Preprocessing…")
-        self.send(Request.PREPROCESS, {"options": options}, self.image_data)
+        if self.chkCrop.isChecked():
+            options["crop"] = [spin.value() / 100 for spin in self.spnCrop]
+        ids = ids or self.selected_ids()
 
-    def on_preprocessed(self, answer):
-        if answer.type != Response.OK:
-            self.receivedView.show_image(None)
-            self.lblReceived.setText(f"Error: {answer.json['message']}")
+        # Every mask that was painted, each as a PNG, one after another
+        masks, data = [], b""
+        for id in ids:
+            if id in self.masks:
+                png = encode_png(self.masks[id][0])
+                masks.append({"id": id, "offset": len(data), "size": len(png)})
+                data += png
+        self.send(
+            Request.PREPROCESS,
+            {
+                "ids": ids,
+                "from": self.cmbFrom.currentText(),
+                "options": options,
+                "masks": masks,
+            },
+            data,
+        )
+
+    def send_recognize(self):
+        self.send(
+            Request.RECOGNIZE,
+            {
+                "ids": self.selected_ids(),
+                "lyrics": self.chkLyrics.isChecked(),
+                "autofill": self.chkAutofill.isChecked(),
+            },
+        )
+
+    # ---- brushes -------------------------------------------------------
+
+    def current_id(self):
+        item = self.lstImages.currentItem()
+        return None if item is None else item.data(Qt.ItemDataRole.UserRole)
+
+    def on_brush_changed(self, name):
+        self.rawView.set_painting(self.paint if name in BRUSHES else None)
+
+    def paint(self, point, starts):
+        """A stroke on the raw image: `point` is None when it ends."""
+        id = self.current_id()
+        raw = self.images.get((id, "raw"))
+        if raw is None:
+            if starts:
+                self.log("request the raw image first, to paint on it")
+            return
+        if point is None:
+            self.last_point = None
+            if self.chkLive.isChecked() and id in self.masks:
+                self.send_preprocess([id])
             return
 
-        width, height = answer.json["width"], answer.json["height"]
-        # The last argument is the length of a row: Qt would expect padding
-        image = QImage(
-            bytes(answer.data), width, height, width, QImage.Format.Format_Grayscale8
-        )
-        self.receivedView.show_image(image)
-        text = f"Preprocessed, {width} × {height}"
-        if answer.json["deskew_angle"] is not None:
-            text += f", turned by {answer.json['deskew_angle']:.2f}°"
-        self.lblReceived.setText(text)
+        if id not in self.masks:
+            size = raw[0][1].size()
+            mask = QImage(size, QImage.Format.Format_Grayscale8)
+            mask.fill(0)
+            shown = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+            shown.fill(Qt.GlobalColor.transparent)
+            self.masks[id] = [mask, shown]
+        mask, shown = self.masks[id]
+
+        value = BRUSHES[self.cmbBrush.currentText()]
+        start = point if starts or self.last_point is None else self.last_point
+        self.last_point = point
+        for image, color in (
+            (mask, QColor(value, value, value)),
+            (shown, BRUSH_COLORS.get(value, QColor(0, 0, 0, 0))),
+        ):
+            painter = QPainter(image)
+            # A stroke replaces what is under it, like the app's brushes
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            pen = QPen(color, self.spnBrush.value())
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            if start == point:
+                painter.drawPoint(QPointF(point))  # a line of no length is nothing
+            else:
+                painter.drawLine(QPointF(start), QPointF(point))
+            painter.end()
+        self.rawView.set_overlay(shown)
+
+    def clear_mask(self):
+        if self.masks.pop(self.current_id(), None) is not None:
+            self.rawView.set_overlay(None)
+            if self.chkLive.isChecked():
+                self.send_preprocess([self.current_id()])
+
+    def selected_ids(self):
+        return [
+            i.data(Qt.ItemDataRole.UserRole) for i in self.lstImages.selectedItems()
+        ]
+
+    def on_loaded(self, answer):
+        """Adds what was loaded to the list, and selects it."""
+        self.lstImages.clearSelection()
+        for image in answer.json["images"]:
+            self.lstImages.setCurrentItem(self.list_item(image))
+        for image in answer.json["images"]:
+            self.list_item(image).setSelected(True)
+
+    def on_list(self, answer):
+        ids = {image["id"] for image in answer.json["images"]}
+        for row in reversed(range(self.lstImages.count())):
+            if self.lstImages.item(row).data(Qt.ItemDataRole.UserRole) not in ids:
+                self.lstImages.takeItem(row)
+        for image in answer.json["images"]:
+            self.list_item(image)
+
+    def list_item(self, image):
+        """The image's line in the list, with its text up to date."""
+        for row in range(self.lstImages.count()):
+            item = self.lstImages.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == image["id"]:
+                break
+        else:
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, image["id"])
+            self.lstImages.addItem(item)
+
+        text = f"{image['id']}: {image['filename'] or '(no file name)'}"
+        if image["page"] is not None:
+            text += f", page {image['page']}"
+        if image["preprocessed"]:
+            text += " ✓"
+        if image["mask"]:
+            text += " (mask)"
+        item.setText(text)
+        item.setToolTip(image["path"] or "")
+        return item
+
+    def on_images(self, answer):
+        received = {}
+        for about in answer.json["images"]:
+            width, height, start = about["width"], about["height"], about["offset"]
+            # The last number is the length of a row: Qt would expect padding
+            image = QImage(
+                bytes(answer.data[start : start + about["size"]]),
+                width,
+                height,
+                width,
+                QImage.Format.Format_Grayscale8,
+            ).copy()
+            if about["version"] == "mask":
+                self.masks[about["id"]] = [image, show_mask(image)]
+                continue
+            key = about["id"], about["version"]
+            received.setdefault(key, []).append((about, image))
+        self.images.update(received)
+        self.show_current()
+
+    def show_current(self, *_):
+        id = self.current_id()
+        for version, label, view in (
+            ("raw", self.lblRaw, self.rawView),
+            ("preprocessed", self.lblPreprocessed, self.preprocessedView),
+        ):
+            pages = self.images.get((id, version), [])
+            starts = view.show_images([image for _, image in pages])
+            if version == "preprocessed" and self.chkBoxes.isChecked():
+                for (about, _), x in zip(pages, starts):
+                    page = self.recognized.get((id, about["page_area"]))
+                    if page is not None:
+                        view.draw_page(
+                            page,
+                            x,
+                            self.spnMinConfidence.value(),
+                            self.chkLines.isChecked(),
+                            self.chkUnclassified.isChecked(),
+                        )
+            if not pages:
+                label.setText(f"{version}: not requested yet")
+                continue
+            about = pages[0][0]
+            text = f"{version} {id}, {about['width']} × {about['height']}"
+            if about.get("deskew_angle") is not None:
+                text += f", turned by {about['deskew_angle']:.2f}°"
+            found = [self.recognized.get((id, a["page_area"])) for a, _ in pages]
+            if version == "preprocessed" and all(found):
+                items = [item for page in found for item in page["items"]]
+                lyrics = sum(item["kind"] == "lyric" for item in items)
+                text += f", {len(items) - lyrics} signs, {lyrics} removed as text"
+            label.setText(text)
+        if id in self.masks:
+            self.rawView.set_overlay(self.masks[id][1])
 
     # ---- log -----------------------------------------------------------
 
@@ -366,7 +863,10 @@ class TestMenu(QWidget):
         self.log(f"{arrow} {name}, id {message.id}")
         self.log(f"  header  {stream.getvalue()[:HEADER.size].hex(' ')}")
         if message.json:
-            self.log(f"  json    {json.dumps(message.json, ensure_ascii=False)}")
+            text = json.dumps(message.json, ensure_ascii=False)
+            if len(text) > LOG_JSON_LENGTH:
+                text = f"{text[:LOG_JSON_LENGTH]} … ({len(text)} characters)"
+            self.log(f"  json    {text}")
         if message.data:
             start = message.data[:16].hex(" ")
             self.log(f"  data    {len(message.data)} bytes: {start} …")

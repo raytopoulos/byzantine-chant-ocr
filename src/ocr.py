@@ -327,7 +327,15 @@ def prepare_image(image, preprocess_options, faint=None, deskew_angle=None):
     binary, page.transform, page.deskew_angle = preprocess_image_with_transform(
         image, preprocess_options, faint, deskew_angle
     )
+    analyse_page(page, binary)
+    return page
 
+
+def analyse_page(page, binary):
+    """
+    Everything after preprocessing and before recognition, on a binary page
+    (white ink): segmentation, text removal and the contours to recognize.
+    """
     page.preprocessed_image = binary
     page.segmentation = segment(binary)
     page.image_with_text_removed = remove_text(
@@ -343,8 +351,6 @@ def prepare_image(image, preprocess_options, faint=None, deskew_angle=None):
 
     for i, m in enumerate(page.matches):
         m.id = i
-
-    return page
 
 
 def prepare_matches_from_contours(

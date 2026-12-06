@@ -1,4 +1,6 @@
 import math
+import os
+from pathlib import Path
 
 import cv2
 import imutils
@@ -188,3 +190,10 @@ def downsize(image, max_width=2550, max_height=3300):
         new_dimensions = (int(w * scaling_factor), int(h * scaling_factor))
         image = cv2.resize(image, new_dimensions, interpolation=cv2.INTER_AREA)
     return image
+
+
+def write_atomically(path: Path, data: bytes):
+    """Writes a file so that a crash can't leave half of it behind."""
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_bytes(data)
+    os.replace(temp, path)
