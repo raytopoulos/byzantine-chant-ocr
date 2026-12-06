@@ -20,18 +20,12 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
-from corrections_memory import (
-    box_dict,
-    encode_png,
-    image_hash,
-    is_missing_or_empty,
-    page_name,
-    rect_on_raw_page,
-)
-from embeddings import write_atomically
+from corrections_memory import box_dict, page_images, rect_on_raw_page
+from image_store import encode_json, is_missing_or_empty
 from page_edits import REASON_USER
 from tesseract import Initial
 from text_removal import REASON_MELISMA
+from util import write_atomically
 
 SCHEMA_VERSION = 1
 FILE_NAME = "lyrics.json"
@@ -319,8 +313,7 @@ def create_missing_file(root):
 
 
 def encode(pages) -> bytes:
-    data = {"schema_version": SCHEMA_VERSION, "pages": pages}
-    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    return encode_json({"schema_version": SCHEMA_VERSION, "pages": pages})
 
 
 def read_file(root) -> list[dict]:
@@ -331,7 +324,7 @@ def read_file(root) -> list[dict]:
         data = json.loads(path.read_text("utf-8-sig"))
         version, pages = data["schema_version"], data["pages"]
         for page in pages:
-            page_key(page)
+            page["raw"]["image"], page["page_area"]
     except (ValueError, KeyError, TypeError) as e:
         raise ValueError(f"{path} is damaged: {e!r}") from e
     if version != SCHEMA_VERSION:
@@ -339,52 +332,44 @@ def read_file(root) -> list[dict]:
     return pages
 
 
-def page_key(entry):
-    return entry["raw"]["image"], entry["page_area"]
-
-
-def save(root, pages, sources, source_path, reader) -> int:
+def save(images, pages, reader) -> int:
     """
     Writes the lyrics of `pages` to lyrics.json, replacing what it had for the
-    same pages, and the images that aren't saved yet. `sources` has the raw
-    pages by index. Returns how many letters were written.
+    same images. `images` is the ImageStore the pages are in. Returns how many
+    letters were written.
     """
-    root = Path(root)
+    root = images.root
     create_missing_file(root)
-    entries = {page_key(entry): entry for entry in read_file(root)}
+    paths = [page_images(images, page) for page in pages]
+    # An image may have been saved as a spread before, or the other way round
+    replaced = {raw for raw, _ in paths}
+    entries = [e for e in read_file(root) if e["raw"]["image"] not in replaced]
 
     count = 0
-    for page in pages:
-        raw_image = sources[page.source_index]
-        name = page_name(source_path, page.original_page_num)
-        raw_path = save_image(root, "raw", name, raw_image)
-        if page.page_area is not None:
-            name += f"_{page.page_area}"
+    for page, (raw_path, preprocessed_path) in zip(pages, paths):
         entry = {
             "raw": {"image": raw_path},
-            "preprocessed": {
-                "image": save_image(root, "preprocessed", name, page.preprocessed_image)
-            },
+            "preprocessed": {"image": preprocessed_path},
             "page_area": page.page_area,
             "tesseract": {"version": reader.version, "languages": reader.languages},
             "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "letters": [
-                letter_entry(page, rect, reading, raw_image.shape)
+                letter_entry(page, rect, reading)
                 for rect, reading in in_reading_order(page)
             ],
         }
-        entries[page_key(entry)] = entry
+        entries.append(entry)
         count += len(entry["letters"])
 
-    write_atomically(root / FILE_NAME, encode(list(entries.values())))
+    write_atomically(root / FILE_NAME, encode(entries))
     return count
 
 
-def letter_entry(page, rect, reading, raw_shape) -> dict:
+def letter_entry(page, rect, reading) -> dict:
     entry = {
         "text": reading.text,
         "confidence": round(reading.confidence, 4),
-        "raw_box": box_dict(rect_on_raw_page(page, rect, raw_shape)),
+        "raw_box": box_dict(rect_on_raw_page(page, rect)),
         "preprocessed_box": box_dict([int(v) for v in rect]),
     }
     if reading.initial is not None:
@@ -424,14 +409,3 @@ def in_reading_order(page) -> list[tuple]:
             lines.append([box])
         last = middle
     return [(box, page.lyrics[box]) for line in lines for box in sorted(line)]
-
-
-def save_image(root, folder, name, image) -> str:
-    """Saves the image unless it is there already; returns its path in `root`."""
-    ending = f"_{image_hash(image)}.png"
-    for file in (root / "sources" / folder).glob("*" + ending):
-        return f"sources/{folder}/{file.name}"
-    path = f"sources/{folder}/{name}{ending}"
-    (root / path).parent.mkdir(parents=True, exist_ok=True)
-    write_atomically(root / path, encode_png(image))
-    return path

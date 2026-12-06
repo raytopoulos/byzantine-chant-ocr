@@ -11,7 +11,6 @@ Only `memory` changes. After an add or remove, join the two again.
 """
 
 import io
-import os
 from pathlib import Path
 from typing import NamedTuple
 
@@ -19,6 +18,7 @@ import cv2
 import numpy as np
 
 from model import transform
+from util import write_atomically
 
 EMBEDDING_SIZE = 1280
 
@@ -176,10 +176,3 @@ def normalize(vectors):
     """Scales vectors to length 1, so that their dot product is the cosine."""
     lengths = np.linalg.norm(vectors, axis=-1, keepdims=True)
     return vectors / np.maximum(lengths, 1e-12)
-
-
-def write_atomically(path: Path, data: bytes):
-    """Writes a file so that a crash can't leave half of it behind."""
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_bytes(data)
-    os.replace(temp, path)

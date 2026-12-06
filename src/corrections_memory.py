@@ -2,27 +2,26 @@
 Remembers the user's corrections, for kNN suggestions and for the dataset.
 Everything is kept in the app's data folder:
 
-    corrections.json       the corrections: labels, and where each crop is
-    memory.npz             their embeddings; only a cache, made from the crops
-    sources/raw/           the corrected pages as they were loaded
-    sources/preprocessed/  the same pages as OCR saw them, before text removal
+    corrections.json  the corrections: labels, and where each crop is
+    memory.npz        their embeddings; only a cache, made from the crops
 
-A crop is a box on a preprocessed page; it has no file of its own.
+A crop is a box on a preprocessed page; it has no file of its own. The pages are
+kept by image_store. They can be preprocessed again, which moves the boxes on
+them, but the boxes on the raw pages always stay right.
 """
 
-import hashlib
 import json
-import re
 import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-import cv2
 import numpy as np
 
-from embeddings import Embeddings, RankedLabel, embed, has_embedding, write_atomically
+from embeddings import Embeddings, RankedLabel, embed, has_embedding
+from image_store import encode_json, is_missing_or_empty
 from ocr import make_test_image
+from util import write_atomically
 
 SCHEMA_VERSION = 1
 
@@ -51,13 +50,14 @@ class CorrectionsMemory:
     disk only with save(). load() goes back to what is on the disk.
     """
 
-    def __init__(self, root, model, model_version, reference_path=None):
+    def __init__(self, images, model, model_version, reference_path=None):
         """
-        `root` is the app's data folder. `reference_path` is the file with the
+        `images` is the ImageStore with the pages. `reference_path` is the file with the
         known embeddings (see scripts/create_reference.py). Without one, or if
         it was made for another model, only the corrections are known.
         """
-        self.root = Path(root)
+        self.images = images
+        self.root = images.root
         self._use_model(model, model_version, reference_path)
         self.load()
 
@@ -94,7 +94,6 @@ class CorrectionsMemory:
         create_missing_files(self.root)
 
         self.entries = read_corrections(self.root)  # id -> entry
-        self._unsaved_images = {}  # path in the JSON -> image
         self.unsaved = False
 
         cached = read_embeddings(self.root / "memory.npz")
@@ -116,20 +115,25 @@ class CorrectionsMemory:
         ids, labels, vectors = [], [], []
         self.without_image = []
 
+        places = {
+            id: self.images.locate(entry["raw"], entry["preprocessed"])
+            for id, entry in self.entries.items()
+        }
         # By page, to read each page only once
         image_path, image = None, None
         for id, entry in sorted(
-            self.entries.items(), key=lambda item: item[1]["preprocessed"]["image"]
+            self.entries.items(), key=lambda item: places[item[0]]["image"]
         ):
             if id in rows:
                 vector = cached.vectors[rows[id]]
             else:
-                if entry["preprocessed"]["image"] != image_path:
-                    image_path = entry["preprocessed"]["image"]
-                    image = self._read_image(image_path)
+                if places[id]["image"] != image_path:
+                    image_path = places[id]["image"]
+                    image = self.images.read(image_path)
                 crop = None
-                if image is not None:
-                    crop = make_test_image(image, box_rect(entry["preprocessed"]))
+                # The sign may be missing from the page now, because of a mask
+                if has_ink(image, box_rect(places[id])):
+                    crop = make_test_image(image, box_rect(places[id]))
                 if crop is None:
                     self.without_image.append(id)
                     continue
@@ -162,17 +166,13 @@ class CorrectionsMemory:
             suggestions.append(ranked)
         return suggestions
 
-    def add_correction(
-        self, page, raw_image, source_path, match, label, restored=False
-    ) -> str:
+    def add_correction(self, page, match, label, restored=False) -> str:
         """
         Remembers that `match` on `page` (a PageAnalysis) is a `label`, and
         returns the correction's id. Correcting the same sign again replaces
         the earlier correction, possibly under a new id.
 
-        `raw_image` is the whole input page the PageAnalysis was made from, and
-        `source_path` the file it came from, which only names the saved images.
-        `restored` tells that text removal had dropped the sign.
+        The page must be in the image store. `restored` tells that text removal had dropped the sign.
         """
         r = match.bounding_rect
         rect = tuple(int(v) for v in (r.x, r.y, r.w, r.h))
@@ -181,24 +181,15 @@ class CorrectionsMemory:
             raise ValueError(f"There is nothing to remember in the box {rect}")
         vector = embed(crop, self.model)
 
-        raw_rect = rect_on_raw_page(page, rect, raw_image.shape)
-        name = page_name(source_path, page.original_page_num)
-        raw = {
-            "image": self._keep_image("raw", name, raw_image),
-            "box": box_dict(raw_rect),
-        }
-        if page.page_area is not None:
-            name += f"_{page.page_area}"
-        preprocessed = {
-            "image": self._keep_image("preprocessed", name, page.preprocessed_image),
-            "box": box_dict(rect),
-        }
+        raw_rect = rect_on_raw_page(page, rect)
+        raw_path, preprocessed_path = page_images(self.images, page)
+        raw = {"image": raw_path, "box": box_dict(raw_rect)}
+        preprocessed = {"image": preprocessed_path, "box": box_dict(rect)}
 
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        # An id stands for one crop, so that an embedding can't go stale: the
-        # same sign gets a new id if its box or its page changed
+        # The same sign gets a new id if its box changed
         id, created = uuid.uuid4().hex, now
-        old_id = self._find(raw["image"], raw_rect)
+        old_id = self._find(raw_path, raw_rect)
         if old_id is not None:
             old = self.entries[old_id]
             created = old["created"]
@@ -239,12 +230,11 @@ class CorrectionsMemory:
         self.unsaved = True
         return id
 
-    def find_correction(self, page, raw_image, match) -> str | None:
+    def find_correction(self, page, match) -> str | None:
         """The id of the correction made to this sign, if there is one."""
         r = match.bounding_rect
-        raw_rect = rect_on_raw_page(page, (r.x, r.y, r.w, r.h), raw_image.shape)
-        path = self._find_image("raw", image_hash(raw_image))
-        return None if path is None else self._find(path, raw_rect)
+        raw_rect = rect_on_raw_page(page, (r.x, r.y, r.w, r.h))
+        return self._find(page_images(self.images, page)[0], raw_rect)
 
     def remove_correction(self, id):
         """Forgets a correction. The images of its page are left on the disk."""
@@ -256,33 +246,30 @@ class CorrectionsMemory:
 
     def save(self):
         """
-        Writes the images first and the embeddings last. If it is interrupted,
-        the JSON never mentions an image that isn't there, and the embeddings
-        are completed by the next load().
+        Writes the embeddings last. If it is interrupted, they are completed by
+        the next load().
         """
         create_missing_files(self.root)
-
-        used = set()
+        self.images.refresh()
         for entry in self.entries.values():
-            used.update((entry["raw"]["image"], entry["preprocessed"]["image"]))
-        for path, image in self._unsaved_images.items():
-            if path in used and not (self.root / path).exists():
-                write_atomically(self.root / path, encode_png(image))
+            entry["preprocessed"] = self.images.locate(
+                entry["raw"], entry["preprocessed"]
+            )
 
         write_atomically(
             self.root / "corrections.json", encode_corrections(self.entries.values())
         )
         self.memory.save(self.root / "memory.npz")
-        self._unsaved_images = {}
         self.unsaved = False
 
     def crop(self, id):
         """The correction's crop at its original size, or None."""
-        entry = self.entries[id]["preprocessed"]
-        image = self._read_image(entry["image"])
+        entry = self.entries[id]
+        place = self.images.locate(entry["raw"], entry["preprocessed"])
+        image = self.images.read(place["image"])
         if image is None:
             return None
-        x, y, w, h = box_rect(entry)
+        x, y, w, h = box_rect(place)
         return image[y : y + h, x : x + w]
 
     def _find(self, raw_path, raw_rect):
@@ -294,50 +281,15 @@ class CorrectionsMemory:
                     best_id, best = id, shared
         return best_id
 
-    def _find_image(self, folder, hash):
-        """The path of an image we already have, whatever its name is."""
-        ending = f"_{hash}.png"
-        for path in self._unsaved_images:
-            if path.startswith(f"sources/{folder}/") and path.endswith(ending):
-                return path
-        for file in (self.root / "sources" / folder).glob("*" + ending):
-            return f"sources/{folder}/{file.name}"
-        # The file was deleted, but there may still be corrections for it
-        for entry in self.entries.values():
-            if entry[folder]["image"].endswith(ending):
-                return entry[folder]["image"]
-        return None
-
-    def _keep_image(self, folder, name, image):
-        """
-        Returns the path an image has in the JSON, and holds on to the image
-        until save() if it has no file yet.
-        """
-        hash = image_hash(image)
-        path = self._find_image(folder, hash) or f"sources/{folder}/{name}_{hash}.png"
-        if path not in self._unsaved_images and not (self.root / path).exists():
-            self._unsaved_images[path] = image.copy()
-        return path
-
-    def _read_image(self, path):
-        if path in self._unsaved_images:
-            return self._unsaved_images[path]
-        try:
-            data = np.fromfile(self.root / path, np.uint8)
-        except OSError:
-            return None
-        return cv2.imdecode(data, cv2.IMREAD_GRAYSCALE) if data.size else None
-
 
 def create_missing_files(root):
     """
-    Creates the folders and files that are missing. Never touches a file that
+    Creates the files that are missing. Never touches a file that
     has something in it. The user may delete any of them at any time, so this
     runs when the app starts and again before every load and save.
     """
     root = Path(root)
-    for folder in ("raw", "preprocessed"):
-        (root / "sources" / folder).mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True)
 
     if is_missing_or_empty(root / "corrections.json"):
         write_atomically(root / "corrections.json", encode_corrections([]))
@@ -346,13 +298,8 @@ def create_missing_files(root):
         Embeddings("").save(root / "memory.npz")
 
 
-def is_missing_or_empty(path) -> bool:
-    return not path.exists() or path.stat().st_size == 0
-
-
 def encode_corrections(entries) -> bytes:
-    data = {"schema_version": SCHEMA_VERSION, "corrections": list(entries)}
-    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    return encode_json({"schema_version": SCHEMA_VERSION, "corrections": list(entries)})
 
 
 def read_corrections(root) -> dict:
@@ -386,26 +333,25 @@ def read_embeddings(path) -> Embeddings | None:
         return None
 
 
-def image_hash(image) -> str:
-    digest = hashlib.sha256(str(image.shape).encode())
-    digest.update(np.ascontiguousarray(image))
-    return digest.hexdigest()[:12]
+def page_images(images, page) -> tuple[str, str]:
+    """The paths of a page's raw and preprocessed image in the JSON files."""
+    if page.image_id is None:
+        raise ValueError("The page itself could not be saved")
+    entry = images.get(page.image_id)
+    for saved in entry["preprocessed"]:
+        if saved["page_area"] == page.page_area:
+            return entry["raw"], saved["image"]
+    raise ValueError("Another instance of the app divided the page differently")
 
 
-def encode_png(image) -> bytes:
-    ok, data = cv2.imencode(".png", image)
-    if not ok:
-        raise ValueError("Could not encode the page as PNG")
-    return data.tobytes()
+def has_ink(image, rect) -> bool:
+    if image is None:
+        return False
+    x, y, w, h = rect
+    return bool(image[y : y + h, x : x + w].any())
 
 
-def page_name(source_path, page_num) -> str:
-    """A readable start for an image's file name, e.g. "anastasimatarion_p013"."""
-    name = re.sub(r"[^\w.-]+", "_", Path(source_path).stem)[:60]
-    return name if page_num is None else f"{name}_p{page_num:03d}"
-
-
-def rect_on_raw_page(page, rect, raw_shape) -> tuple:
+def rect_on_raw_page(page, rect) -> tuple:
     """Maps a box on the preprocessed page to the raw page it was made from."""
     x, y, w, h = rect
     corners = np.array(
@@ -414,7 +360,7 @@ def rect_on_raw_page(page, rect, raw_shape) -> tuple:
     if page.transform is not None:
         corners = np.linalg.inv(page.transform) @ corners
 
-    height, width = raw_shape[:2]
+    height, width = page.source_shape
     xs = np.clip(np.round(corners[0]), 0, width).astype(int)
     ys = np.clip(np.round(corners[1]), 0, height).astype(int)
     x0, y0 = int(xs.min()), int(ys.min())

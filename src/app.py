@@ -4,7 +4,6 @@ import sys
 import traceback
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pymupdf
 from PySide6.QtCore import QThread, Signal
@@ -37,6 +36,7 @@ from detection_viewer import (
     VIEW_RESULTS,
     DetectionViewer,
 )
+from image_store import ImageStore, StoreError, read_image
 from interpretation_options import InterpretationOptions
 from item_panel import ItemPanel
 from model import load_onnx_model
@@ -57,6 +57,7 @@ from ocr import (
     save_analysis,
     write_analysis_to_stream,
 )
+from page_mask import fit_mask
 from tesseract import TesseractMissing, load_tesseract
 from version import __version__
 
@@ -78,15 +79,6 @@ STEP_HINTS = {
 }
 
 
-def read_greyscale_image(path):
-    """
-    Reads an image as greyscale. Unlike cv2.imread, this also works with
-    non-ASCII paths (e.g. Greek folder names) on Windows.
-    """
-    data = np.fromfile(path, dtype=np.uint8)
-    return cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
-
-
 class PreprocessThread(QThread):
     """
     Step 2: preprocesses input pages (everything before recognition).
@@ -96,6 +88,10 @@ class PreprocessThread(QThread):
     `deskew_angles` maps a page index to angles to reuse (see
     ocr.preprocess_source). The result is `self.pages`: page index -> list
     of PageAnalysis.
+
+    The input pages and the results are saved in `images`, an ImageStore.
+    `image_ids` maps page indices to the ids they got there. If saving fails,
+    `store_error` tells why; the OCR works without it.
     """
 
     error = Signal(str)
@@ -110,6 +106,8 @@ class PreprocessThread(QThread):
         crop,
         masks,
         sources,
+        images,
+        image_ids,
         deskew_angles=None,
     ):
         super().__init__()
@@ -120,6 +118,9 @@ class PreprocessThread(QThread):
         self.crop = crop
         self.masks = masks
         self.sources = dict(sources)
+        self.images = images
+        self.image_ids = dict(image_ids)
+        self.store_error = None
         self.deskew_angles = deskew_angles or {}
         self.pages = {}
 
@@ -132,7 +133,10 @@ class PreprocessThread(QThread):
                     for i, image in load_pdf_sources(self.infile_path, missing):
                         self.sources[i] = image
                 else:
-                    self.sources[0] = read_greyscale_image(self.infile_path)
+                    image = read_image(self.infile_path)
+                    if image is None:
+                        raise ValueError(f"Can't read {self.infile_path}")
+                    self.sources[0] = image
 
             for i in self.indices:
                 if i not in self.sources:
@@ -147,10 +151,35 @@ class PreprocessThread(QThread):
                     original_page_num=i + 1 if is_pdf else None,
                     deskew_angles=self.deskew_angles.get(i),
                 )
+                self.save_images(i, i + 1 if is_pdf else None)
 
             self.finished.emit()
         except:
             self.error.emit(traceback.format_exc())
+
+    def save_images(self, index, page_num):
+        if self.images is None:
+            return
+        pages = self.pages[index]
+        try:
+            id = self.image_ids.get(index)
+            if id not in self.images.entries:
+                entry, _ = self.images.add(
+                    self.sources[index], self.infile_path, page_num
+                )
+                id = self.image_ids[index] = entry["id"]
+            mask = self.masks.get(index)
+            if mask is not None:
+                mask = fit_mask(mask, self.sources[index].shape)
+            self.images.save_preprocessed(
+                id,
+                [(p.page_area, p.preprocessed_image, p.transform) for p in pages],
+                mask,
+            )
+            for page in pages:
+                page.image_id = id
+        except (StoreError, OSError) as e:
+            self.store_error = str(e)
 
 
 class RecognizeThread(QThread):
@@ -411,6 +440,9 @@ class MyWidget(QWidget):
         # Steps: 1 input, 2 preprocessed, 3 results
         self.step = STEP_INPUT
         self.sources = {}  # page index -> greyscale page at OCR resolution
+        self.images = None  # ImageStore, if images.json can be used
+        self.image_ids = {}  # page index -> its id in there
+        self.store_error = None  # the last one that was shown
         self.pages = []  # preprocessed (and later recognized) pages
         self.pages_key = None  # what the pages were made from
         self.pages_options = None  # preprocessing options they were made with
@@ -505,6 +537,7 @@ class MyWidget(QWidget):
 
             # Results of the previous input no longer apply
             self.sources = {}
+            self.image_ids = {}
             self.pages = []
             self.pages_key = None
             self.dirty_sources = set()
@@ -546,7 +579,7 @@ class MyWidget(QWidget):
         else:
             path = self.infile_path
             self.viewer.show_source(
-                [os.path.basename(path)], lambda _: read_greyscale_image(path)
+                [os.path.basename(path)], lambda _: read_image(path)
             )
 
     def preview_first_page_in_range(self):
@@ -717,7 +750,26 @@ class MyWidget(QWidget):
             angles.setdefault(p.source_index, []).append(p.deskew_angle)
         return angles
 
+    def open_images(self):
+        """Reads images.json, so that the pages get ids nothing else has."""
+        if self.images is None:
+            try:
+                self.images = ImageStore(get_datadir())
+            except (StoreError, OSError) as e:
+                self.show_store_error(str(e))
+
+    def show_store_error(self, msg):
+        if msg is None or msg == self.store_error:
+            return  # not again after every brush stroke
+        self.store_error = msg
+        self.display_error(
+            f"The pages can't be saved:\n{msg}\n\n"
+            "Recognition works as usual, but corrections and lyrics can't be "
+            "remembered."
+        )
+
     def start_preprocess(self, indices, options, reuse_angles, key, live=False):
+        self.open_images()
         worker = PreprocessThread(
             self.infile_path,
             indices,
@@ -726,6 +778,8 @@ class MyWidget(QWidget):
             key[3],
             self.viewer.page_masks(),
             self.sources,
+            self.images,
+            self.image_ids,
             self.deskew_angles(options) if reuse_angles else None,
         )
         worker.error.connect(self.on_worker_error)
@@ -743,7 +797,9 @@ class MyWidget(QWidget):
         if worker is not self.worker:
             return  # QThread emits `finished` too, after run() did
         self.sources = worker.sources
+        self.image_ids = worker.image_ids
         self.worker = None
+        self.show_store_error(worker.store_error)
 
         if live or key == self.pages_key:
             # Swap in the reprocessed pages, keeping the others (and their
@@ -925,7 +981,9 @@ class MyWidget(QWidget):
         model = (self.model, self.metadata.model_version, self.reference_path)
         try:
             if self.memory is None:
-                self.memory = CorrectionsMemory(get_datadir(), *model)
+                if self.images is None:
+                    raise StoreError(self.store_error)
+                self.memory = CorrectionsMemory(self.images, *model)
             elif self.memory.model is not self.model:
                 self.memory.set_model(*model)
         except Exception as e:
@@ -978,18 +1036,15 @@ class MyWidget(QWidget):
     def remember_correction(self, page, match, choice, restored):
         if not self.memory_in_use():
             return
-        raw_image = self.sources[page.source_index]
         try:
             if choice == CHOICE_IGNORE:
                 # It says nothing about what the sign is, except that an
                 # earlier correction of it was wrong
-                id = self.memory.find_correction(page, raw_image, match)
+                id = self.memory.find_correction(page, match)
                 if id is not None:
                     self.memory.remove_correction(id)
             else:
-                self.memory.add_correction(
-                    page, raw_image, self.infile_path, match, choice, restored
-                )
+                self.memory.add_correction(page, match, choice, restored)
         except Exception as e:
             self.display_error(f"This correction could not be remembered:\n{e}")
 
@@ -1077,13 +1132,9 @@ class MyWidget(QWidget):
 
         if self.tesseract is not None:
             try:
-                count = lyrics.save(
-                    get_datadir(),
-                    self.pages,
-                    self.sources,
-                    self.infile_path,
-                    self.tesseract,
-                )
+                if self.images is None:
+                    raise StoreError(self.store_error)
+                count = lyrics.save(self.images, self.pages, self.tesseract)
                 status += f". Lyric boxes in lyrics.json: {count}"
             except Exception as e:
                 self.display_error(f"The notes were saved, but not the lyrics:\n{e}")
@@ -1202,6 +1253,7 @@ def launch_normal():
     widget.setWindowTitle(f"Byzantine Chant OCR v{__version__}")
     widget.resize(1300, 900)
     widget.show()
+    widget.open_images()
 
     sys.exit(app.exec())
 
@@ -1272,7 +1324,7 @@ def process_input(args):
             crop=crop,
         )
     else:
-        image = read_greyscale_image(args.input)
+        image = read_image(args.input)
         results = process_image(
             image,
             model,
@@ -1452,6 +1504,6 @@ if __name__ == "__main__":
     if args.headless and args.input is not None:
         process_input(args)
     elif args.headless:
-        sys.exit(headless.run(__version__))
+        sys.exit(headless.run(__version__, get_datadir()))
     else:
         launch_normal()

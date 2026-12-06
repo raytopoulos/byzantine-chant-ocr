@@ -40,6 +40,8 @@ class PageAnalysis:
         # coordinates to this page's (preprocessed) coordinates.
         # Not serialized.
         self.source_index = 0
+        # The id of that input page in the image store, if it could be saved
+        self.image_id = None
         self.source_shape = None
         self.transform = None
         self.deskew_angle = None
