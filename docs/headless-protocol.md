@@ -42,7 +42,8 @@ never converted to text.
 
 `code` is for programs, `message` for people. Codes so far: `unknown_request`,
 `bad_json`, `bad_request`, `wrong_protocol`, `bad_options`, `bad_mask`, `bad_image`,
-`unknown_id`, `not_preprocessed`, `model`, `memory`, `no_tesseract`, `missing_file` (an image was deleted from the
+`unknown_id`, `not_preprocessed`, `not_recognized`, `unknown_item`, `unknown_label`,
+`no_label`, `model`, `network`, `memory`, `no_tesseract`, `missing_file` (a file is not there, or an image was deleted from the
 data folder), `too_large`, `storage` (`images.json` can't be used), `internal`, and
 `protocol` (message id 0, and the app stops, because it can't find the start of the next
 message).
@@ -62,8 +63,42 @@ message).
 
 | Type | Name | Request | Answer |
 | --- | --- | --- | --- |
-| `0x10` | `LOAD_MODEL` | `{model?, metadata?}`, paths; the latest model without them, downloaded if missing | `{model_version, labels, extra_labels}` for the list of labels |
-| `0x11` | `UPDATE_MODEL` | | `{release}` |
+| `0x10` ✅ | `LOAD_MODEL` | `{model?, metadata?}` | `{model_version, latest, model, embedding, labels}` |
+| `0x11` ✅ | `UPDATE_MODEL` | `{force?}` | `{release, updated, in_use}` |
+
+The app uses the latest model unless `LOAD_MODEL` says otherwise. It is kept in
+`models/latest` in the data folder, and downloaded the first time it is needed.
+
+#### LOAD_MODEL
+
+- Without `model` and `metadata`, the latest model is used, downloaded if it isn't
+  there. With them, they are absolute paths to an `.onnx` file and its
+  `metadata.json`; one without the other is `bad_request`, a file that isn't there
+  `missing_file`, and one that can't be loaded `model`. Then nothing changes.
+- The answer is the model now in use: `latest` tells whether it is the latest one,
+  `model` is its path otherwise, and `labels` are as in `RECOGNIZE`.
+- `embedding` is false for older models that only classify. With them, the
+  corrections memory can't be used: `remember`, `autofill` and `GET_SUGGESTIONS`
+  are the error `memory`.
+- The corrections of this session are merged first (see `SAVE_MEMORY`), and the
+  memory is opened again with the new model. Opening it computes the embedding of
+  every correction once, from its page, which can take a while for many.
+- Pages recognized before keep what the old model found. Autofill skips them;
+  `RECOGNIZE` them again to use the new model.
+- The known signs are in `reference.npz` beside the model, made with
+  `scripts/create_reference.py`. Without it, or if it is for another version,
+  suggestions and autofill only compare with the corrections.
+
+#### UPDATE_MODEL
+
+- Looks up the latest release in `dist/model/latest.json` of the repository, and
+  downloads it to `models/latest` if it is newer than the one there, or with
+  `force`. Both files are downloaded before either is replaced, so a failed
+  download leaves the old model. Without a connection: `network`.
+- `release` is its tag, such as `model/v0.0.4`, and `updated` whether it was
+  downloaded. If the latest model was in use, the new one is used from now on, as
+  with `LOAD_MODEL`. `in_use` is the model in use, as `LOAD_MODEL` answers, or
+  `null` if none was loaded yet.
 
 ### Images
 
@@ -154,7 +189,7 @@ with `mask`: whether a mask is saved for the image. Otherwise `version` is `raw`
 | --- | --- | --- | --- |
 | `0x30` ✅ | `PREPROCESS` | `{ids, from?, options, masks?}` + the masks | the same as `REQUEST_IMAGE` gives for `preprocessed` |
 | `0x31` ✅ | `RECOGNIZE` | `{ids, lyrics?, autofill?}` | `{pages: [{id, page_area, width, height, baselines, textlines, items}], labels}` |
-| `0x32` ✅ | `GROUP` | `{ids, min_confidence?, martyria_confidence?}` | `{pages: [{id, page_area, groups}]}` |
+| `0x32` ✅ | `GROUP` | `{ids, min_confidence?, martyria_confidence?}` | `{pages: [{id, page_area, groups, other_text}]}` |
 
 #### PREPROCESS
 
@@ -209,7 +244,7 @@ entry for each, in that order. Its boxes are on the preprocessed page, which is
 
 - The first `RECOGNIZE` loads the latest model, and downloads it if it isn't in the
   data folder yet. That can take a while; after that it stays loaded. If it fails,
-  the error is `model`. (`LOAD_MODEL`, to choose another one, is still a proposal.)
+  the error is `model`. `LOAD_MODEL` chooses another one.
 - `autofill` (default false) fills in labels from the corrections memory, as the
   app's "Autofill from memory" does. If the memory can't be used: `memory`.
 - `lyrics` (default false) reads the text that was removed with Tesseract. If it
@@ -289,6 +324,36 @@ recognized since it was preprocessed is the error `not_recognized`.
 - `box` holds all of its items. `group` counts from 0 on each page, in reading
   order.
 
+The lyrics are put with the notes by where they stand, as Neanes keeps them:
+
+```json
+{"group": 0, "type": "title", "items": [603, 604, 595, ...], "box": [397, 453, 1384, 70],
+ "text": "Άξιον εστι ηχος α Πα Γρηγοριου Πρωτοψάλτου", "confidence": 0.983}
+{"group": 1, "type": "drop_cap", "items": [567], "box": [336, 587, 103, 167],
+ "text": "Α", "confidence": 0.5507, "initial": {"greek": {...}, "english": {...}}}
+{"group": 2, "line": 0, "type": "note", "neume": "oligonKentimaAbove", ...}
+{"group": 4, "line": 0, "type": "note", "neume": "ison", ...,
+ "lyrics": {"items": [563, 562], "box": [778, 728, 57, 27], "text": "ον", "confidence": 0.9929}}
+```
+
+- A syllable goes with the note line whose baseline is the nearest above it, and
+  there with a note: the syllables and the notes of a line are matched in their
+  order, each syllable to the note it stands under. Martyriae and tempo signs get
+  none. Words that text removal found as one syllable are split where there is a
+  word gap, as a note has one syllable.
+- A large initial (archigramma) is the start of the first note's lyrics. As in
+  Neanes, where it is a drop cap of its own, it is a `drop_cap` group right before
+  that note, and the note's `lyrics` are what follows it.
+- The text above the first notes of the page, and over them, is its `title`, one
+  group first. Its `text` has a line for each line of it.
+- A note with no syllable, over a melisma underscore, has `melisma: true`: it
+  continues the syllable before it.
+- `other_text` is lyric text that is under no note, such as a page number below
+  the last line: `[{items, box, text?, confidence?}]`.
+- `items` are the lyric items of `RECOGNIZE`. `text` and `confidence` (of the
+  least sure letter) are there once the lyrics were read with Tesseract
+  (`lyrics: true`); without it, the boxes are placed all the same.
+
 ### Corrections
 
 | Type | Name | Request | Answer |
@@ -349,8 +414,39 @@ model, or one of the user's corrections (`from_user`). It works with or without
 
 | Type | Name | Request | Answer |
 | --- | --- | --- | --- |
-| `0x50` | `GET_RESULT` | `{ids, min_confidence?, martyria_confidence?}` | the contents of a `.byzocr` file |
+| `0x50` ✅ | `GET_RESULT` | `{ids, min_confidence?, martyria_confidence?}` | `{schema_version, app_version, pages}` |
 | `0x51` ✅ | `SAVE_MEMORY` | | `{corrections, merged, letters}` |
+
+#### GET_RESULT
+
+Everything known of the pages, as one JSON document, in place of a `.byzocr`
+file: it parses straight into the client's objects. The app saves nothing: the
+client keeps it, or writes it to a file, if the user wants to.
+
+```json
+{
+  "schema_version": 1,
+  "app_version": "...",
+  "pages": [{
+    "id": 3, "page_area": null, "page": null, "model_version": "...",
+    "width": 2480, "height": 3508, "baselines": [...], "textlines": [...],
+    "segmentation": {"oligon_width": 42.0, "oligon_height": 12.0,
+                     "avg_text_height": 31.5, "avg_baseline_gap": 196.0},
+    "items": [...], "groups": [...], "other_text": [...]
+  }]
+}
+```
+
+- Each page is its `RECOGNIZE` page and its `GROUP` page together, as they are
+  now: the request is `GROUP`'s, with its errors and thresholds.
+- `page` is the page of a PDF, or `null`. `model_version` is that of the model
+  that recognized the page.
+- `segmentation` has the page's sizes, in pixels of the preprocessed image:
+  `oligon_width` is what the `.byzocr` importer used to place martyriae.
+- `schema_version` changes when the document changes in a way an older client
+  can't read.
+- What a `.byzocr` file called `matches` are the `items`, and its
+  `interpreted_groups` are the `groups`, with their lyrics in them.
 
 #### SAVE_MEMORY
 
@@ -376,7 +472,7 @@ large files aren't written again for each:
 ## A session
 
 ```text
-HELLO → LOAD_MODEL → LOAD_IMAGE → REQUEST_IMAGE (raw)
+HELLO → UPDATE_MODEL → LOAD_IMAGE → REQUEST_IMAGE (raw)
 PREPROCESS
 PREPROCESS with a mask     after each brush stroke
 RECOGNIZE → GROUP

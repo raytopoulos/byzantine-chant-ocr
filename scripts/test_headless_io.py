@@ -91,13 +91,18 @@ GROUP_COLORS = {
     "note": QColor(120, 40, 200),
     "martyria": QColor(170, 90, 0),
     "tempo": QColor(0, 120, 120),
+    "title": QColor(190, 0, 60),
+    "drop_cap": QColor(0, 70, 220),
 }
+COLOR_LYRICS = QColor(0, 150, 60)
 GROUP_FIELDS = ("accidental", "fthora", "gorgon", "time", "quality")
 COLOR_SELECTED = QColor(255, 200, 0)
 COLOR_SUGGESTION = QColor(0, 120, 60)
 
 # Longer JSON is cut short in the log: a recognized page has thousands of lines
 LOG_JSON_LENGTH = 1500
+
+NEWLINE = chr(10)
 
 PING_JSON = {"text": "Άξιον εστί"}
 PING_DATA = bytes(range(256))  # every byte value, to see that none is changed
@@ -286,7 +291,8 @@ class ImageView(QGraphicsView):
         frame.setZValue(3)
 
     def draw_groups(self, groups, x):
-        """The notes from GROUP, around the boxes they were made of."""
+        """The groups from GROUP, around the boxes they were made of, with lines
+        to their lyrics."""
         scene = self.scene()
         for group in groups:
             color = GROUP_COLORS.get(group["type"], COLOR_UNCLASSIFIED)
@@ -296,19 +302,46 @@ class ImageView(QGraphicsView):
                 cosmetic_pen(color, 1.5, Qt.PenStyle.DashDotLine),
             )
             outline.setZValue(1)
+            if group["type"] in ("title", "drop_cap"):
+                caption = group.get("text", "?").replace(NEWLINE, " / ")
+                tooltip = f"group {group['group']}: {group['type']}{NEWLINE}{caption}"
+                tooltip += f"{NEWLINE}items: {group['items']}"
+                outline.setToolTip(tooltip)
+                self.draw_caption(x + bx - 4, by - 4, caption, color).setToolTip(
+                    tooltip
+                )
+                continue
+
             caption = group.get("neume") or group["type"]
             extras = [group[k] for k in GROUP_FIELDS if k in group]
             if group.get("vareia"):
                 extras.insert(0, "vareia")
-            tooltip = "\n".join(
-                [
-                    f"group {group['group']}: {group['type']}, line {group['line']}",
-                    caption,
-                    *extras,
-                    "items: "
-                    + ", ".join(f"{k} {v}" for k, v in group["items"].items()),
-                ]
-            )
+            lines = [
+                f"group {group['group']}: {group['type']}, line {group['line']}",
+                caption,
+                *extras,
+                "items: " + ", ".join(f"{k} {v}" for k, v in group["items"].items()),
+            ]
+            lyric = group.get("lyrics")
+            if lyric is not None:
+                lx, ly, lw, lh = lyric["box"]
+                scene.addRect(
+                    QRectF(x + lx - 2, ly - 2, lw + 4, lh + 4),
+                    cosmetic_pen(COLOR_LYRICS, 1.5),
+                ).setZValue(1)
+                scene.addLine(
+                    x + bx + w / 2,
+                    by + h + 4,
+                    x + lx + lw / 2,
+                    ly - 2,
+                    cosmetic_pen(COLOR_LYRICS, 1),
+                ).setZValue(1)
+                lines.append(
+                    f"lyrics: {lyric.get('text', '?')}, items {lyric['items']}"
+                )
+            if group.get("melisma"):
+                lines.append("continues a melisma")
+            tooltip = NEWLINE.join(lines)
             outline.setToolTip(tooltip)
             text = self.draw_caption(
                 x + bx - 4, by + h + 4, " ".join([caption, *extras]), color, True
@@ -395,6 +428,21 @@ class TestMenu(QWidget):
         self.btnShutdown.clicked.connect(lambda: self.send(Request.SHUTDOWN))
         self.lblStatus = QLabel()
 
+        self.btnLatestModel = QPushButton("Latest model")
+        self.btnLatestModel.setToolTip("Uses the latest model, downloaded if missing")
+        self.btnLatestModel.clicked.connect(lambda: self.send(Request.LOAD_MODEL))
+        self.btnChooseModel = QPushButton("Load model…")
+        self.btnChooseModel.setToolTip("Asks for an .onnx file, then its metadata")
+        self.btnChooseModel.clicked.connect(self.choose_model)
+        self.btnUpdateModel = QPushButton("Update model")
+        self.btnUpdateModel.clicked.connect(
+            lambda: self.send(
+                Request.UPDATE_MODEL, {"force": self.chkForceUpdate.isChecked()}
+            )
+        )
+        self.chkForceUpdate = QCheckBox("even if it is the same")
+        self.lblModel = QLabel("model: not loaded yet")
+
         self.btnLoadPaths = QPushButton("Load files…")
         self.btnLoadPaths.setToolTip("Sends only the paths, of any number of files")
         self.btnLoadPaths.clicked.connect(self.load_paths)
@@ -425,6 +473,14 @@ class TestMenu(QWidget):
             "confidence below"
         )
         self.btnGroup.clicked.connect(lambda: self.send_group(self.selected_ids()))
+        self.btnResult = QPushButton("Save result…")
+        self.btnResult.setToolTip(
+            "Asks for GET_RESULT of the selected images, with the minimum "
+            "confidence below, and saves it as a JSON file"
+        )
+        self.btnResult.clicked.connect(self.send_get_result)
+        # Where the answer of GET_RESULT goes
+        self.result_path = None
         self.chkGroups = QCheckBox("Show groups")
         self.chkGroups.setChecked(True)
         self.chkLyrics = QCheckBox("Lyrics with Tesseract")
@@ -545,6 +601,15 @@ class TestMenu(QWidget):
         buttons = QHBoxLayout()
         for button in (self.btnHello, self.btnPing, self.btnShutdown):
             buttons.addWidget(button)
+        buttons.addSpacing(24)
+        for widget in (
+            self.btnLatestModel,
+            self.btnChooseModel,
+            self.btnUpdateModel,
+            self.chkForceUpdate,
+            self.lblModel,
+        ):
+            buttons.addWidget(widget)
         buttons.addStretch()
         buttons.addWidget(self.lblStatus)
 
@@ -598,6 +663,7 @@ class TestMenu(QWidget):
         recognizing.addWidget(self.chkGroups)
         recognizing.addWidget(QLabel("min confidence"))
         recognizing.addWidget(self.spnMinConfidence)
+        recognizing.addWidget(self.btnResult)
         recognizing.addSpacing(16)
         recognizing.addWidget(self.lblLegend)
         recognizing.addStretch()
@@ -675,6 +741,7 @@ class TestMenu(QWidget):
         self.btnPreprocess.setEnabled(selected)
         self.btnRecognize.setEnabled(selected)
         self.btnGroup.setEnabled(selected)
+        self.btnResult.setEnabled(selected)
 
     def on_finished(self, exit_code, _):
         self.log(f"the app stopped with exit code {exit_code}")
@@ -724,7 +791,16 @@ class TestMenu(QWidget):
             name += f" to {request.name} after {milliseconds:.1f} ms"
         self.log_message("←", name, answer)
 
-        if request == Request.PING and answer.type == Response.OK:
+        if request == Request.LOAD_MODEL and answer.type == Response.OK:
+            self.show_model(answer.json)
+        elif request == Request.UPDATE_MODEL and answer.type == Response.OK:
+            if answer.json["in_use"] is not None:
+                self.show_model(answer.json["in_use"])
+            self.log(
+                f"  {answer.json['release']}: "
+                + ("downloaded" if answer.json["updated"] else "already there")
+            )
+        elif request == Request.PING and answer.type == Response.OK:
             same = answer.json == PING_JSON and answer.data == PING_DATA
             self.log("  came back unchanged" if same else "  CAME BACK DIFFERENT")
         elif request == Request.LOAD_IMAGE and answer.type == Response.OK:
@@ -762,6 +838,8 @@ class TestMenu(QWidget):
             self.send_suggestions()
         elif request == Request.GET_SUGGESTIONS and answer.type == Response.OK:
             self.show_suggestions(answer.json)
+        elif request == Request.GET_RESULT and answer.type == Response.OK:
+            self.save_result(answer.json)
         elif request == Request.GROUP and answer.type == Response.OK:
             for page in answer.json["pages"]:
                 self.grouped[page["id"], page["page_area"]] = page["groups"]
@@ -863,6 +941,34 @@ class TestMenu(QWidget):
             {"ids": ids, "min_confidence": self.spnMinConfidence.value()},
         )
 
+    def send_get_result(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save result", "result.json", "JSON (*.json)"
+        )
+        if not path:
+            return
+        self.result_path = path
+        self.send(
+            Request.GET_RESULT,
+            {
+                "ids": self.selected_ids(),
+                "min_confidence": self.spnMinConfidence.value(),
+            },
+        )
+
+    def save_result(self, content):
+        path, self.result_path = self.result_path, None
+        if path is None:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(content, f, ensure_ascii=False, separators=(",", ":"))
+        except OSError as e:
+            self.log(f"can't save the result: {e}")
+            return
+        groups = sum(len(page["groups"]) for page in content["pages"])
+        self.log(f"saved {len(content['pages'])} pages, {groups} groups to {path}")
+
     def regroup(self):
         """Another minimum confidence makes other notes."""
         id = self.current_id()
@@ -870,6 +976,27 @@ class TestMenu(QWidget):
             self.send_group([id])
 
     # ---- corrections ---------------------------------------------------
+
+    def choose_model(self):
+        model, _ = QFileDialog.getOpenFileName(
+            self, "Model", filter="ONNX model (*.onnx)"
+        )
+        if not model:
+            return
+        metadata, _ = QFileDialog.getOpenFileName(
+            self, "Its metadata", str(Path(model).parent), "Metadata (*.json)"
+        )
+        if metadata:
+            self.send(Request.LOAD_MODEL, {"model": model, "metadata": metadata})
+
+    def show_model(self, about):
+        text = f"model {about['model_version']}"
+        text += " (latest)" if about["latest"] else f" ({Path(about['model']).name})"
+        if not about["embedding"]:
+            text += ", no memory"
+        self.lblModel.setText(text)
+        self.lblModel.setToolTip(about["model"] or "")
+        self.set_labels(about["labels"])
 
     def set_labels(self, labels):
         """The list to choose from, as in the app: the model's, then Neanes'."""
