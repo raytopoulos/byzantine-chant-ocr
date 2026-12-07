@@ -47,17 +47,24 @@ MAX_DATA_SIZE = 1024 * 1024 * 1024
 MAX_PAGE_SIZE = 2550 * 3300
 
 
+# The version of GET_RESULT's document, for clients that keep it
+RESULT_SCHEMA_VERSION = 1
+
+
 class Request(IntEnum):
     """From the client. All are below 0x80."""
 
     HELLO = 0x01
     PING = 0x02
     SHUTDOWN = 0x03
+    LOAD_MODEL = 0x10
+    UPDATE_MODEL = 0x11
     LOAD_IMAGE = 0x20
     REQUEST_IMAGE = 0x21
     PREPROCESS = 0x30
     RECOGNIZE = 0x31
     GROUP = 0x32
+    GET_RESULT = 0x50
     SET_ITEM = 0x40
     GET_SUGGESTIONS = 0x41
     SAVE_MEMORY = 0x51
@@ -148,6 +155,8 @@ class Session:
         self.data_dir = data_dir
         self._images = None
         self.model = None  # (onnx model, metadata, known embeddings)
+        # (model, metadata) paths of the model to use; None for the latest
+        self.model_files = None
         self.memory = None  # CorrectionsMemory, for autofill
         self.tesseract = None
         # The last recognized pages, by (id, page area), for the requests that
@@ -158,11 +167,14 @@ class Session:
             Request.HELLO: self.hello,
             Request.PING: self.ping,
             Request.SHUTDOWN: self.shutdown,
+            Request.LOAD_MODEL: self.load_model_request,
+            Request.UPDATE_MODEL: self.update_model,
             Request.LOAD_IMAGE: self.load_image,
             Request.REQUEST_IMAGE: self.request_image,
             Request.PREPROCESS: self.preprocess,
             Request.RECOGNIZE: self.recognize,
             Request.GROUP: self.group,
+            Request.GET_RESULT: self.get_result,
             Request.SET_ITEM: self.set_item,
             Request.GET_SUGGESTIONS: self.get_suggestions,
             Request.SAVE_MEMORY: self.save_memory,
@@ -369,7 +381,6 @@ class Session:
         """Finds the signs on preprocessed pages, and tells what they are."""
         import autofill
         from analysis_models import PageAnalysis
-        from neanes_labels import extra_labels
         from ocr import analyse_page, recognize_page
 
         use_lyrics = read_flag(request.json, "lyrics")
@@ -396,6 +407,7 @@ class Session:
                 page.recognized = True
                 page.item_numbers = {}
                 page.read_lyrics = reader is not None
+                page.model_version = str(metadata.model_version)
                 pages.append(page)
 
         autofill.refresh(pages, memory)
@@ -405,18 +417,44 @@ class Session:
         for page in pages:
             number_items(page)
             self.pages[page.image_id, page.page_area] = page
-        labels = {
-            "model": sorted(metadata.classes),
-            "neanes": extra_labels(metadata.classes),
-        }
         return {
             "pages": [describe_recognized(page) for page in pages],
-            "labels": labels,
+            "labels": describe_labels(metadata),
         }, b""
 
     def group(self, request):
-        """Puts the signs of recognized pages together into notes, as the
-        .byzocr file has them."""
+        """Puts the signs of recognized pages together into notes, with their
+        lyrics."""
+        answer = []
+        for page in self.grouped_pages(request.json):
+            answer.append(describe_groups(page))
+        return {"pages": answer}, b""
+
+    def get_result(self, request):
+        """Everything known of recognized pages, as one JSON document: what a
+        .byzocr file had, for the client to keep or import."""
+        pages = []
+        for page in self.grouped_pages(request.json):
+            groups = describe_groups(page)
+            pages.append(
+                {
+                    **describe_recognized(page),
+                    "page": page.original_page_num,
+                    "model_version": page.model_version,
+                    "segmentation": describe_segmentation(page.segmentation),
+                    "groups": groups["groups"],
+                    "other_text": groups["other_text"],
+                }
+            )
+        return {
+            "schema_version": RESULT_SCHEMA_VERSION,
+            "app_version": self.app_version,
+            "pages": pages,
+        }, b""
+
+    def grouped_pages(self, content) -> list:
+        """The recognized pages of the ids in a request, grouped with its
+        options."""
         from interpretation import interpret_page_analysis
         from interpretation_options import InterpretationOptions
 
@@ -425,8 +463,8 @@ class Session:
             ("min_confidence", "min_confidence_threshold"),
             ("martyria_confidence", "martyria_confidence_threshold"),
         ):
-            if name in request.json:
-                value = request.json[name]
+            if name in content:
+                value = content[name]
                 if not is_number(value) or not 0 <= value <= 1:
                     raise RequestError(
                         "bad_request", f"{name} must be a number from 0 to 1"
@@ -435,7 +473,7 @@ class Session:
 
         images = self.open_images()
         pages = []
-        for id in read_ids(request.json):
+        for id in read_ids(content):
             for saved in preprocessed_pages(images.get(id)):
                 page = self.pages.get((id, saved["page_area"]))
                 if page is None:
@@ -444,21 +482,10 @@ class Session:
                     )
                 pages.append(page)
 
-        answer = []
         for page in pages:
             number_items(page)
             interpret_page_analysis(page, options)
-            answer.append(
-                {
-                    "id": page.image_id,
-                    "page_area": page.page_area,
-                    "groups": [
-                        describe_group(n, e)
-                        for n, e in enumerate(page.interpreted_groups)
-                    ],
-                }
-            )
-        return {"pages": answer}, b""
+        return pages
 
     def set_item(self, request):
         """Corrects one item, as choosing in the app's list does."""
@@ -668,28 +695,120 @@ class Session:
         for page in pages:
             lyrics.update(page)
 
-    def load_model(self):
-        """The latest model, downloaded the first time."""
-        if self.model is None:
-            from model import load_onnx_model
-            from model_downloader import download_latest_model
-            from model_metadata import load_metadata
+    def load_model_request(self, request):
+        """Changes to another model, or back to the latest one."""
+        content = request.json
+        paths = [content.get(name) for name in ("model", "metadata")]
+        if paths == [None, None]:
+            files = None
+        elif not all(isinstance(p, str) and os.path.isabs(p) for p in paths):
+            raise RequestError(
+                "bad_request",
+                "model and metadata are both absolute paths, or both left out",
+            )
+        else:
+            for path in paths:
+                if not os.path.isfile(path):
+                    raise RequestError("missing_file", f"There is no file {path}")
+            files = tuple(paths)
+        self.use_model(files, self.read_model(files))
+        return self.describe_model(), b""
 
-            folder = Path(self.data_dir) / "models" / "latest"
-            model_path = folder / "current_model.onnx"
-            metadata_path = folder / "metadata.json"
+    def update_model(self, request):
+        """Downloads the latest model if there is a newer one."""
+        from model_downloader import (
+            download_latest_model,
+            fetch_latest_info,
+            release_version,
+        )
+        from model_metadata import load_metadata
+
+        force = read_flag(request.json, "force")
+        folder = self.latest_folder()
+        try:
+            info = fetch_latest_info()
+        except Exception as e:
+            raise RequestError("network", f"The latest release can't be found: {e}")
+        version = release_version(info["latest_release"])
+        try:
+            current = load_metadata(str(folder / "metadata.json")).model_version
+        except Exception:
+            current = None  # missing or damaged: downloaded again
+        answer = {"release": info["latest_release"], "updated": False}
+        if force or str(current) != version or not self.latest_files_exist():
+            print(f"Downloading {info['latest_release']}…", file=sys.stderr)
             try:
-                if not model_path.exists() or not metadata_path.exists():
+                download_latest_model(folder, info)
+            except Exception as e:
+                raise RequestError("network", f"The model can't be downloaded: {e}")
+            answer["updated"] = True
+            if self.model_files is None and self.model is not None:
+                # The one in use was the latest, so the new one is used now
+                self.use_model(None, self.read_model(None))
+        answer["in_use"] = self.describe_model() if self.model is not None else None
+        return answer, b""
+
+    def latest_folder(self) -> Path:
+        return Path(self.data_dir) / "models" / "latest"
+
+    def latest_files_exist(self) -> bool:
+        folder = self.latest_folder()
+        return all(
+            (folder / name).is_file()
+            for name in ("current_model.onnx", "metadata.json")
+        )
+
+    def load_model(self):
+        """The model in use; the first time, the latest one, downloaded if needed."""
+        if self.model is None:
+            self.model = self.read_model(self.model_files)
+        return self.model
+
+    def read_model(self, files):
+        """(model, metadata, known embeddings) from files, or the latest model."""
+        from model import load_onnx_model
+        from model_downloader import download_latest_model
+        from model_metadata import load_metadata
+
+        try:
+            if files is None:
+                folder = self.latest_folder()
+                if not self.latest_files_exist():
                     print("Downloading the model…", file=sys.stderr)
                     download_latest_model(folder)
-                self.model = (
-                    load_onnx_model(str(model_path)),
-                    load_metadata(str(metadata_path)),
-                    folder / "reference.npz",
-                )
-            except Exception as e:
-                raise RequestError("model", f"The model can't be loaded: {e}")
-        return self.model
+                files = (folder / "current_model.onnx", folder / "metadata.json")
+            model_path, metadata_path = (Path(f) for f in files)
+            return (
+                load_onnx_model(str(model_path)),
+                load_metadata(str(metadata_path)),
+                model_path.parent / "reference.npz",
+            )
+        except Exception as e:
+            raise RequestError("model", f"The model can't be loaded: {e}")
+
+    def use_model(self, files, loaded):
+        """
+        Uses another model. The corrections of this session are merged first,
+        and the memory is opened again with the new model when it is needed.
+        """
+        if self.memory is not None:
+            if self.memory.unsaved:
+                self.memory.save()
+            self.memory = None
+        self.model, self.model_files = loaded, files
+
+    def describe_model(self) -> dict:
+        from embeddings import has_embedding
+
+        model, metadata, reference = self.model
+        return {
+            "model_version": str(metadata.model_version),
+            "latest": self.model_files is None,
+            "model": None if self.model_files is None else self.model_files[0],
+            # Without it, the corrections memory can't be used
+            "embedding": has_embedding(model),
+            "labels": describe_labels(metadata),
+        }
 
     def open_memory(self):
         from corrections_memory import CorrectionsMemory
@@ -772,6 +891,21 @@ def describe_recognized(page) -> dict:
     }
 
 
+def describe_segmentation(segmentation) -> dict:
+    """The sizes GET_RESULT gives of a page, in pixels of the preprocessed
+    image."""
+
+    def number(value):
+        return None if value is None else round(float(value), 2)
+
+    return {
+        "oligon_width": number(segmentation.oligon_width),
+        "oligon_height": number(segmentation.oligon_height),
+        "avg_text_height": number(segmentation.avg_text_height),
+        "avg_baseline_gap": number(segmentation.avg_baseline_gap),
+    }
+
+
 def describe_items(page) -> list[dict]:
     """The items of a page: its signs in reading order, then the removed regions."""
     from page_edits import REASON_MEMORY, REASON_USER
@@ -819,13 +953,7 @@ def describe_items(page) -> list[dict]:
             item["text"] = reading.text
             item["confidence"] = round(float(reading.confidence), 4)
             if reading.initial is not None:
-                item["initial"] = {
-                    name: vote and {"text": vote[0], "confidence": round(vote[1], 4)}
-                    for name, vote in (
-                        ("greek", reading.initial.greek),
-                        ("english", reading.initial.english),
-                    )
-                }
+                item["initial"] = describe_initial(reading.initial)
         items.append(item)
     return items
 
@@ -833,7 +961,90 @@ def describe_items(page) -> list[dict]:
 # ---- answers about images --------------------------------------------------
 
 
-def describe_group(number, element) -> dict:
+def describe_labels(metadata) -> dict:
+    """The labels a sign can be given, as in the app's list."""
+    from neanes_labels import extra_labels
+
+    return {
+        "model": sorted(metadata.classes),
+        "neanes": extra_labels(metadata.classes),
+    }
+
+
+def describe_groups(page) -> dict:
+    """
+    A page as GROUP returns it: its title, then the notes, martyriae and tempo
+    signs with their lyrics, and drop caps before the notes they start.
+    """
+    from lyric_placement import extent, place_lyrics
+
+    elements = page.interpreted_groups
+    placement = place_lyrics(page, elements)
+    _, regions = number_items(page)
+    numbers = {tuple(int(v) for v in rect): n for n, (rect, _) in regions.items()}
+
+    def describe_text(boxes, lines=None):
+        """Items, box and what was read of some lyric boxes."""
+        boxes = sorted(tuple(int(v) for v in b) for b in boxes)
+        x, y, w, h = extent(boxes)
+        text = {
+            "items": [numbers[b] for b in boxes if b in numbers],
+            "box": [int(x), int(y), int(w), int(h)],
+        }
+        readings = [page.lyrics[b] for b in boxes if b in page.lyrics]
+        if readings:
+            if lines is None:
+                text["text"] = "".join(r.text for r in readings)
+            else:
+                text["text"] = NEWLINE.join(
+                    " ".join(read_syllable(page, s) for s in line) for line in lines
+                )
+            text["confidence"] = round(float(min(r.confidence for r in readings)), 4)
+        return text
+
+    groups = []
+    if placement.title:
+        boxes = [b for line in placement.title for s in line for b in s]
+        groups.append({"type": "title", **describe_text(boxes, placement.title)})
+    for index, element in enumerate(elements):
+        if index in placement.drop_caps:
+            box = placement.drop_caps[index]
+            drop_cap = {"type": "drop_cap", **describe_text([box])}
+            reading = page.lyrics.get(tuple(box))
+            if reading is not None and reading.initial is not None:
+                drop_cap["initial"] = describe_initial(reading.initial)
+            groups.append(drop_cap)
+        group = describe_group(element)
+        if index in placement.syllables:
+            group["lyrics"] = describe_text(placement.syllables[index])
+        if index in placement.melisma:
+            group["melisma"] = True
+        groups.append(group)
+    for number, group in enumerate(groups):
+        group["group"] = number
+    # The number first, as it is easier to read
+    groups = [{"group": g.pop("group"), **g} for g in groups]
+
+    return {
+        "id": page.image_id,
+        "page_area": page.page_area,
+        "groups": groups,
+        "other_text": [describe_text(s) for s in placement.unplaced],
+    }
+
+
+def read_syllable(page, syllable) -> str:
+    return "".join(page.lyrics[b].text for b in sorted(syllable) if b in page.lyrics)
+
+
+def describe_initial(initial) -> dict:
+    return {
+        name: vote and {"text": vote[0], "confidence": round(vote[1], 4)}
+        for name, vote in (("greek", initial.greek), ("english", initial.english))
+    }
+
+
+def describe_group(element) -> dict:
     """A note, martyria or tempo sign as GROUP returns it, with the items it was
     made of."""
     content = element.to_dict()
@@ -868,7 +1079,6 @@ def describe_group(number, element) -> dict:
     if vareia is not None:
         items["vareia"] = vareia.base.item
     return {
-        "group": number,
         **content,
         "box": [int(left), int(top), int(right - left), int(bottom - top)],
         "items": items,
@@ -1165,6 +1375,9 @@ def is_bool(value):
 # SET_ITEM's actions. "ignore" is also the memory's word for an ignored sign.
 ACTIONS = ("label", "confirm", "ignore", "lyric")
 IGNORE = "ignore"
+
+# Between the lines of a title
+NEWLINE = chr(10)
 
 
 def is_number(value):

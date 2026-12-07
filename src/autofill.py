@@ -1,7 +1,9 @@
 """
 Fills in labels from the corrections memory without asking: a sign that looks
 more like one of the user's corrections than like any known sign gets the label
-of that correction, and one that looks like corrected lyric text is removed.
+of that correction, and one that looks like corrected lyric text is removed. If
+the correction has the label the model gave anyway, as after "I'm sure", the
+sign is made 100% sure instead.
 
 Only what the model labelled is filled in. What the user set is left alone, and
 so is what text removal removed. Filled-in labels are not corrections, so they
@@ -22,6 +24,10 @@ MIN_SIMILARITY = 0.65
 # Without the known signs to compare with, only the corrected signs themselves
 # (when a page is opened again) are safe to fill in.
 MIN_SIMILARITY_WITHOUT_KNOWN = 0.95
+
+# A sign the model was this sure of is kept anyway, so confirming it changes
+# nothing: it is left as the model's (detection_viewer.HIGH_CONFIDENCE)
+CONFIRMED_BELOW = 0.9
 
 
 def refresh(pages, memory: CorrectionsMemory | None) -> int:
@@ -81,6 +87,12 @@ def fill_page(page, memory: CorrectionsMemory) -> int:
     for i in candidates:
         match, label = matches[i], memory.memory.labels[best_rows[i]]
         if label == match.predicted_label:
+            # An "I'm sure": the label is right, but the model wasn't sure of
+            # it, so the notes may have left it out
+            if match.predicted_confidence < CONFIRMED_BELOW:
+                match.confidence = 1.0
+                match.memory_similarity = best[i].item()
+                count += 1
             continue
         if label == LYRIC:
             page_edits.remove_as_lyric(page, match, page_edits.REASON_MEMORY)
