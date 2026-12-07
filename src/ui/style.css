@@ -1,0 +1,301 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  font: 13px system-ui, sans-serif;
+  color: #1f1f1f;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid #ddd;
+}
+
+#status {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #555;
+}
+
+#status.error {
+  color: #b00020;
+  white-space: normal;
+}
+
+header button {
+  padding: 2px 8px;
+  font: inherit;
+  cursor: pointer;
+}
+
+/* Narrow pane: list above the image. Wide pane: list beside it. */
+main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+nav {
+  max-height: 35%;
+  overflow: auto;
+  border-bottom: 1px solid #ddd;
+}
+
+@media (min-width: 520px) {
+  main {
+    flex-direction: row;
+  }
+
+  nav {
+    width: 200px;
+    max-height: none;
+    border-bottom: none;
+    border-right: 1px solid #ddd;
+  }
+}
+
+#images {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+}
+
+#images button {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+#images button:hover {
+  background: #f0f0f0;
+}
+
+#images button[aria-current] {
+  background: #dbe8fb;
+}
+
+.name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.details {
+  color: #666;
+  font-size: 11px;
+}
+
+#workspace {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+button {
+  padding: 3px 10px;
+  border: 1px solid #c4c4c4;
+  border-radius: 4px;
+  background: white;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: #f0f0f0;
+}
+
+button:disabled {
+  color: #999;
+  cursor: default;
+}
+
+button[aria-pressed='true'] {
+  border-color: #3b74c9;
+  background: #dbe8fb;
+}
+
+button.primary {
+  border-color: #2f64b3;
+  background: #3b74c9;
+  color: white;
+}
+
+button.primary:hover:not(:disabled) {
+  background: #2f64b3;
+}
+
+button.primary:disabled {
+  border-color: #9db5da;
+  background: #9db5da;
+  color: white;
+}
+
+#tools > :not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 6px 8px;
+  border-bottom: 1px solid #ddd;
+}
+
+.option {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+input[type='number'] {
+  width: 4em;
+  font: inherit;
+}
+
+#stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px;
+  background: #f4f4f4;
+}
+
+#steps:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-top: 1px solid #ddd;
+}
+
+#step-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  color: #555;
+}
+
+figure {
+  margin: 0 0 8px;
+}
+
+/* An image, with what is drawn over it at the same size. */
+.frame {
+  position: relative;
+  overflow: hidden;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 20%);
+}
+
+canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: white;
+}
+
+canvas.overlay {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  background: none;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.crop-box {
+  position: absolute;
+  border: 2px solid #e8860c;
+  box-shadow: 0 0 0 100vmax rgb(0 0 0 / 35%);
+  cursor: move;
+  touch-action: none;
+}
+
+.crop-handle {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  margin: -8px;
+  border: 2px solid #e8860c;
+  background: white;
+}
+
+.crop-n,
+.crop-s {
+  left: 50%;
+  cursor: ns-resize;
+}
+
+.crop-e,
+.crop-w {
+  top: 50%;
+  cursor: ew-resize;
+}
+
+.crop-n,
+.crop-ne,
+.crop-nw {
+  top: 0;
+}
+
+.crop-s,
+.crop-se,
+.crop-sw {
+  top: 100%;
+}
+
+.crop-w,
+.crop-nw,
+.crop-sw {
+  left: 0;
+}
+
+.crop-e,
+.crop-ne,
+.crop-se {
+  left: 100%;
+}
+
+.crop-ne,
+.crop-sw {
+  cursor: nesw-resize;
+}
+
+.crop-nw,
+.crop-se {
+  cursor: nwse-resize;
+}
+
+figcaption {
+  color: #666;
+  font-size: 11px;
+}
+
+.hint {
+  color: #666;
+}

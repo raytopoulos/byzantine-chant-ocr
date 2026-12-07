@@ -22,3 +22,5 @@ train_log.txt
 e2e.report.json
 e2e.report.full.json
 e2e/data/*.actual.yaml
+# Neanes runs the plugin from source with this when it is not packaged
+manifest.debug.json

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Byzantine Chant OCR</title>
+    <link rel="stylesheet" href="style.css" />
+    <!-- Provided by Neanes: defines window.neanes -->
+    <script src="/__neanes/bridge.js"></script>
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <header>
+      <span id="status" role="status">Starting the OCR app…</span>
+      <button id="refresh" type="button" title="Reload the image list">⟳</button>
+    </header>
+    <main>
+      <nav aria-label="Images">
+        <ul id="images"></ul>
+      </nav>
+      <section id="workspace">
+        <div id="tools">
+          <form id="options" hidden>
+            <span class="option">
+              <label><input type="checkbox" name="deskew" checked /> Deskew</label>
+              <label title="The largest turn, in degrees">
+                max <input type="number" name="deskew_max_angle" min="1" max="90" value="5" />°
+              </label>
+            </span>
+            <span class="option">
+              <label><input type="checkbox" name="despeckle" checked /> Despeckle</label>
+              <label title="Specks up to this size go, in pixels">
+                size <input type="number" name="despeckle_size" min="3" max="99" step="2" value="3" />
+              </label>
+            </span>
+            <span class="option">
+              <label><input type="checkbox" name="close" checked /> Close gaps</label>
+              <label title="Gaps up to this size are closed, in pixels">
+                size <input type="number" name="close_size" min="2" max="99" value="2" />
+              </label>
+            </span>
+            <button id="reset-crop" type="button">Whole page</button>
+          </form>
+          <div id="brushes" role="toolbar" aria-label="Brushes" hidden>
+            <button type="button" data-tool="ignore" aria-pressed="true">Ignore</button>
+            <button type="button" data-tool="faint" aria-pressed="false">Faint strokes</button>
+            <button type="button" data-tool="erase" aria-pressed="false">Erase</button>
+            <label>Size <input id="brush-size" type="range" min="4" max="150" value="30" /></label>
+            <button id="undo" type="button">Undo</button>
+            <button id="clear" type="button">Clear</button>
+          </div>
+        </div>
+        <div id="stage" aria-live="polite">
+          <p class="hint">Choose an image.</p>
+        </div>
+        <footer id="steps" hidden>
+          <button id="previous" type="button">Previous</button>
+          <span id="step-name"></span>
+          <button id="next" type="button" class="primary"></button>
+        </footer>
+      </section>
+    </main>
+  </body>
+</html>

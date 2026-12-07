@@ -1,0 +1,9 @@
+{
+  "id": "ocr",
+  "name": "Byzantine Chant OCR",
+  "ui": "ui/index.html",
+  "backend": {
+    "command": "byzantine-chant-ocr.exe",
+    "args": ["--headless"]
+  }
+}
