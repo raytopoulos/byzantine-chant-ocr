@@ -268,7 +268,7 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
             apply_psifiston(e, g)
             apply_heteron(e, g)
             apply_homalon(e, g)
-            apply_endofonon(e, g)
+            apply_endofonon(e, g, analysis.segmentation)
             apply_stavros(e, g)
 
             if vareia is not None:
@@ -420,6 +420,13 @@ def has(g: NeumeGroup, label: str, threshold: float = 1.0) -> bool:
 def apply_sanity_checks(g: NeumeGroup, segmentation: Segmentation):
     def confidence(matches: list[AugmentedContourMatch]) -> float:
         return max(x.confidence for x in matches)
+
+    # Dots on an endofonon are part of it, as books print it to tell it from a
+    # fthora: they are not apli
+    for endofonon in [x for x in g.support if x.label == "endofonon"]:
+        for x in [x for x in g.support if x.label == "apli"]:
+            if on_endofonon(x, endofonon, segmentation):
+                g.support.remove(x)
 
     # Filter out apli that are too low
     for x in find_below(g, "apli"):
@@ -681,10 +688,29 @@ def apply_homalon(e: NoteGroup, g: NeumeGroup):
             e.quality = VocalExpressionNeume.HomalonConnecting
 
 
-def apply_endofonon(e: NoteGroup, g: NeumeGroup):
-    endofonon = find_below(g, "endofonon", 0)
-    if endofonon and endofonon[0].bounding_rect.x > g.base.bounding_rect.x:
-        e.quality = VocalExpressionNeume.Endofonon
+def on_endofonon(
+    dot: ContourMatch, endofonon: ContourMatch, segmentation: Segmentation
+) -> bool:
+    """Whether a dot sits on the top edge of an endofonon, within its width."""
+    rect = endofonon.bounding_rect
+    return (
+        rect.x <= dot.bounding_circle.x <= rect.x + rect.w
+        and rect.y - segmentation.oligon_height
+        <= dot.bounding_circle.y
+        <= rect.y + rect.h / 2
+    )
+
+
+def apply_endofonon(e: NoteGroup, g: NeumeGroup, segmentation: Segmentation):
+    # An endofonon starts under its note, sometimes a little to the left of it.
+    # One that starts farther left is the note's before, running on under this.
+    for endofonon in find_below(g, "endofonon", 0):
+        if (
+            endofonon.bounding_rect.x
+            >= g.base.bounding_rect.x - segmentation.oligon_width / 2
+        ):
+            e.quality = VocalExpressionNeume.Endofonon
+            break
 
 
 def apply_stavros(e: NoteGroup, g: NeumeGroup):

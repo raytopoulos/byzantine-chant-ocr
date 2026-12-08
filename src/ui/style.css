@@ -51,10 +51,28 @@ main {
   min-height: 0;
 }
 
+/* The splitter sets --nav-height or --nav-width (main.js). */
 nav {
-  max-height: 35%;
-  overflow: auto;
-  border-bottom: 1px solid #ddd;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  height: var(--nav-height, 35%);
+  min-height: 0;
+}
+
+#splitter {
+  flex: none;
+  height: 5px;
+  border-top: 1px solid #ddd;
+  cursor: row-resize;
+  touch-action: none;
+}
+
+#splitter:hover,
+#splitter:focus-visible,
+#splitter.dragging {
+  background: #dbe8fb;
+  outline: none;
 }
 
 @media (min-width: 520px) {
@@ -63,17 +81,47 @@ nav {
   }
 
   nav {
-    width: 200px;
-    max-height: none;
-    border-bottom: none;
-    border-right: 1px solid #ddd;
+    width: var(--nav-width, 200px);
+    height: auto;
+  }
+
+  #splitter {
+    width: 5px;
+    height: auto;
+    border-top: none;
+    border-left: 1px solid #ddd;
+    cursor: col-resize;
   }
 }
 
 #images {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
   list-style: none;
   margin: 0;
   padding: 4px;
+}
+
+.loading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  color: #666;
+}
+
+.nav-footer {
+  padding: 6px;
+  border-top: 1px solid #ddd;
+}
+
+#add-image {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
 }
 
 #images button {
@@ -134,6 +182,31 @@ button:disabled {
   cursor: default;
 }
 
+button.icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  min-width: 28px;
+  min-height: 28px;
+}
+
+/* The overlay colors of the brushes (mask.js). */
+neanes-icon.ignore {
+  color: rgb(230 30 30);
+}
+
+neanes-icon.faint {
+  color: rgb(0 170 60);
+}
+
+neanes-icon.size {
+  width: 0.75em;
+  height: 0.75em;
+  vertical-align: middle;
+  color: #555;
+}
+
 button[aria-pressed='true'] {
   border-color: #3b74c9;
   background: #dbe8fb;
@@ -149,10 +222,35 @@ button.primary:hover:not(:disabled) {
   background: #2f64b3;
 }
 
+/* Rules that set display would show hidden elements otherwise. */
+[hidden] {
+  display: none !important;
+}
+
+button.primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* As Neanes' Spinner: circle-notch, 1rem, one turn a second. */
+neanes-icon.spinner {
+  width: 1rem;
+  height: 1rem;
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 button.primary:disabled {
-  border-color: #9db5da;
-  background: #9db5da;
-  color: white;
+  border-color: #c4c4c4;
+  background: #e2e2e2;
+  color: #7a7a7a;
+  cursor: not-allowed;
 }
 
 #tools > :not([hidden]) {
@@ -175,12 +273,32 @@ input[type='number'] {
   font: inherit;
 }
 
-#stage {
+/* The pages, with the panel of the selected item over their bottom. */
+#stage-area {
+  position: relative;
+  display: flex;
   flex: 1;
   min-height: 0;
+  container-type: inline-size;
+}
+
+#stage {
+  flex: 1;
+  min-width: 0;
   overflow: auto;
   padding: 8px;
   background: #f4f4f4;
+}
+
+/* Room to scroll the bottom of the pages out from under the panel. */
+#stage-area.has-panel #stage {
+  padding-bottom: calc(var(--panel-height, 0px) + 20px);
+}
+
+#result-options label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 #steps:not([hidden]) {
@@ -205,6 +323,36 @@ figure {
   margin: 0 0 8px;
 }
 
+.zoom {
+  display: inline-flex;
+  gap: 2px;
+}
+
+#zoom-fit {
+  min-width: 4.5em;
+  padding: 3px 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Painting: the pages are --zoom times the width of the pane, and scroll. */
+#stage.zoomable figure {
+  width: calc(var(--zoom, 1) * 100%);
+}
+
+/* While the page is preprocessed again after a stroke; painting goes on. */
+#stage.updating,
+#stage.updating canvas.overlay {
+  cursor: progress;
+}
+
+#stage.panning canvas.overlay {
+  cursor: grab;
+}
+
+#stage.panning.dragging canvas.overlay {
+  cursor: grabbing;
+}
+
 /* An image, with what is drawn over it at the same size. */
 .frame {
   position: relative;
@@ -226,6 +374,276 @@ canvas.overlay {
   background: none;
   cursor: crosshair;
   touch-action: none;
+}
+
+/* The boxes of the recognized items, in the OCR app's colors. They take
+   clicks only with the select tool; the brushes paint through them. */
+svg.boxes {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+#stage.selecting svg.boxes {
+  pointer-events: all;
+}
+
+#stage.selecting rect.box {
+  cursor: pointer;
+}
+
+#stage.selecting.panning svg.boxes,
+#stage.selecting.panning rect.box {
+  cursor: grab;
+}
+
+#stage.selecting.panning.dragging svg.boxes,
+#stage.selecting.panning.dragging rect.box {
+  cursor: grabbing;
+}
+
+#stage.updating svg.boxes,
+#stage.updating rect.box {
+  cursor: progress;
+}
+
+rect.box,
+rect.selection,
+svg.boxes line {
+  vector-effect: non-scaling-stroke;
+}
+
+rect.box {
+  fill: transparent;
+  stroke-width: 2px;
+}
+
+#stage.selecting rect.box:hover {
+  stroke-width: 3px;
+}
+
+rect.high {
+  stroke: rgb(0 160 60);
+}
+
+rect.kept {
+  stroke: rgb(230 130 0);
+}
+
+rect.low {
+  stroke: rgb(200 0 170);
+  stroke-dasharray: 6 3;
+}
+
+rect.user {
+  stroke: rgb(20 90 255);
+}
+
+rect.memory {
+  stroke: rgb(0 150 190);
+}
+
+rect.unclassified {
+  stroke: rgb(140 140 140);
+  stroke-dasharray: 2 3;
+}
+
+rect.removed {
+  fill: rgb(230 20 20 / 22%);
+  stroke: rgb(230 20 20);
+  stroke-width: 1.5px;
+}
+
+rect.selection {
+  fill: none;
+  stroke: rgb(255 200 0);
+  stroke-width: 3px;
+  pointer-events: none;
+}
+
+svg.boxes line {
+  stroke-width: 1px;
+  stroke-dasharray: 6 4;
+}
+
+line.baseline {
+  stroke: rgb(40 110 230 / 55%);
+}
+
+line.textline {
+  stroke: rgb(0 150 150 / 63%);
+}
+
+/* The selected item: at the bottom left, or along the bottom when narrow. */
+#item-panel {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 340px;
+  max-width: calc(100% - 24px);
+  padding: 8px 10px 10px;
+  border: 1px solid #c4c4c4;
+  border-radius: 6px;
+  background: white;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 18%);
+}
+
+@container (max-width: 480px) {
+  #item-panel {
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: auto;
+    max-width: none;
+    border-width: 1px 0 0;
+    border-radius: 0;
+  }
+}
+
+#item-panel p {
+  margin: 0;
+}
+
+.item-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#item-title {
+  flex: 1;
+  min-width: 0;
+}
+
+#item-state {
+  color: #444;
+  white-space: pre-line;
+}
+
+/* What the model recognized, colored by its confidence. */
+#item-model.prediction {
+  align-self: flex-start;
+  padding: 2px 6px;
+  border-radius: 3px;
+  color: white;
+  font-weight: 600;
+}
+
+#item-model.high {
+  background: rgb(0 160 60);
+}
+
+#item-model.kept {
+  background: rgb(230 130 0);
+}
+
+#item-model.low {
+  background: rgb(200 0 170);
+}
+
+.item-label {
+  color: #555;
+  font-size: 11px;
+}
+
+.item-choice {
+  display: flex;
+  gap: 6px;
+}
+
+#item-sure {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+/* The list of labels (chooser.js): it opens above its button. */
+.chooser {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.chooser-button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+}
+
+.chooser-button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chooser-popup:not([hidden]) {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 4px);
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  /* Wider than its button, but within the pane (cqw: #stage-area). */
+  width: max(100%, min(300px, calc(100cqw - 24px)));
+  border: 1px solid #c4c4c4;
+  border-radius: 6px;
+  background: white;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 18%);
+}
+
+.chooser-popup input {
+  margin: 6px;
+  padding: 3px 6px;
+  font: inherit;
+}
+
+.chooser-popup ul {
+  max-height: min(360px, 55vh);
+  overflow: hidden auto;
+  overflow-wrap: anywhere;
+  margin: 0;
+  padding: 0 0 4px;
+  list-style: none;
+}
+
+.chooser-popup li[role='option'] {
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+.chooser-popup li.active {
+  background: #dbe8fb;
+}
+
+.chooser-popup li[aria-selected='true'] {
+  font-weight: 600;
+}
+
+/* Suggested by the corrections memory: red, as in the OCR app. */
+.chooser-popup li.suggested {
+  color: rgb(220 40 40);
+  font-weight: 600;
+}
+
+.chooser-heading {
+  padding: 6px 10px 2px;
+  color: #777;
+  font-size: 11px;
+}
+
+.chooser-empty {
+  padding: 6px 10px;
+  color: #777;
 }
 
 .crop-box {

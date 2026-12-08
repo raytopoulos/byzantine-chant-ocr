@@ -359,6 +359,20 @@ def extra_labels(classes) -> dict[str, list[str]]:
     return groups
 
 
+def neanes_ids(classes) -> dict[str, str]:
+    """The Neanes ID of each of the model's classes that has one. A class that
+    stands for two IDs gets the first, in the order of NEANES_LABELS."""
+    classes = set(classes)
+    ids = {}
+    for group in NEANES_LABELS.values():
+        for id in group:
+            if id in classes:
+                ids.setdefault(id, id)
+            elif MODEL_CLASS_OF.get(id) in classes:
+                ids.setdefault(MODEL_CLASS_OF[id], id)
+    return ids
+
+
 def is_martyria_note(label: str) -> bool:
     """The letter of a martyria; its sign is what makes it a martyria."""
     return label.startswith("martyriaNote")
