@@ -456,6 +456,23 @@ rect.removed {
   stroke-width: 1.5px;
 }
 
+/* While groups are selected in the editor, the boxes of the others are
+   hidden. They still take clicks, and show while hovered. */
+rect.box.hidden:not(:hover) {
+  fill: transparent;
+  stroke: transparent;
+}
+
+/* A group selected in the editor */
+rect.group {
+  fill: rgb(255 200 0 / 0.15);
+  stroke: rgb(230 150 0);
+  stroke-width: 2px;
+  stroke-dasharray: 8 4;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
 rect.selection {
   fill: none;
   stroke: rgb(255 200 0);
