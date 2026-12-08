@@ -363,6 +363,7 @@ async function openImage(info) {
   };
   current = image;
   selection = null;
+  editorGroups = [];
   showPanel();
   setZoom(1);
   stage.replaceChildren();
@@ -670,8 +671,8 @@ function redrawOverlays() {
 }
 
 function paint(event, view) {
-  // Other buttons, the hand tool and Space+drag pan (see below).
-  if (event.button !== 0 || isPanning() || tool === 'select') {
+  // Other buttons, the hand tool and Ctrl+drag pan (see below).
+  if (event.button !== 0 || isPanning(event) || tool === 'select') {
     return;
   }
   event.preventDefault();
@@ -707,7 +708,7 @@ function paint(event, view) {
 
 // --- Zoom and pan in the last two steps --------------------------------------
 // Zoom is relative to fitting the pane's width. The wheel (or a pinch) zooms
-// about the pointer. Dragging with the hand tool, with Space held, or with the
+// about the pointer. Dragging with the hand tool, with Ctrl held, or with the
 // middle button pans.
 
 function canZoom() {
@@ -719,7 +720,7 @@ const MAX_ZOOM = 12;
 const ZOOM_STEP = 1.25;
 const zoomLabel = document.getElementById('zoom-fit');
 let zoom = 1;
-let spaceHeld = false;
+let ctrlHeld = false;
 
 /** `anchor` is a point in the window that stays put; the pane's center by default. */
 function setZoom(value, anchor) {
@@ -757,39 +758,37 @@ stage.addEventListener(
   { passive: false },
 );
 
-function isPanning() {
-  return tool === 'pan' || spaceHeld;
+/** Whether a drag pans: the hand tool, or Ctrl held (during `event`). */
+function isPanning(event) {
+  return tool === 'pan' || ctrlHeld || Boolean(event?.ctrlKey);
 }
 
 function updatePanning() {
   stage.classList.toggle('panning', isPanning());
 }
 
-// Holding Space pans for as long as it is held, whichever tool is chosen.
+// Holding Ctrl pans for as long as it is held, whichever tool is chosen. The
+// key events only show it in the cursor: a drag reads Ctrl from the pointer
+// event, as the page may not have the keyboard focus.
 document.addEventListener('keydown', (event) => {
-  // Not while typing, such as in the search of the label list.
-  if (event.code === 'Space' && canZoom() && !event.target.matches('input, textarea')) {
-    event.preventDefault(); // no scrolling, no pressing a focused button
-    spaceHeld = true;
+  if (event.key === 'Control' && canZoom()) {
+    ctrlHeld = true;
     updatePanning();
   }
 });
 document.addEventListener('keyup', (event) => {
-  if (event.code === 'Space') {
-    if (spaceHeld) {
-      event.preventDefault(); // a focused button is pressed on keyup
-    }
-    spaceHeld = false;
+  if (event.key === 'Control') {
+    ctrlHeld = false;
     updatePanning();
   }
 });
 window.addEventListener('blur', () => {
-  spaceHeld = false;
+  ctrlHeld = false;
   updatePanning();
 });
 
 stage.addEventListener('pointerdown', (event) => {
-  if (!canZoom() || !(event.button === 1 || (event.button === 0 && isPanning()))) {
+  if (!canZoom() || !(event.button === 1 || (event.button === 0 && isPanning(event)))) {
     return;
   }
   event.preventDefault(); // also no middle-button autoscroll
@@ -925,8 +924,109 @@ async function sendToEditor(image) {
     title: info.page === null ? info.filename : `${info.filename} (${info.page + 1})`,
   });
   documents.set(image.id, answer.documentId);
+  // The groups, and the element in the editor each one became
+  image.groups = json.pages.map((page) => ({ pageArea: page.page_area, groups: page.groups }));
+  image.elements = new Map();
+  image.groupOfElement = new Map();
+  for (const { elementRef, pageArea, group } of answer.groups ?? []) {
+    image.elements.set(groupKey(pageArea, group), elementRef);
+    image.groupOfElement.set(elementRef, groupKey(pageArea, group));
+  }
+  // The new score has new elements: select the corrected box's again.
+  if (current === image && selection) {
+    await selectInEditor(selection);
+  }
   return answer;
 }
+
+// --- Selection shared with the editor -------------------------------------------
+// Selecting in the editor outlines the groups of the selected elements on the
+// page and hides the other boxes, which can still be clicked. Clicking a box
+// selects the element of its group in the editor; clicking the page clears it.
+
+/** Keys of the groups selected in the editor, of the current image. */
+let editorGroups = [];
+
+function groupKey(pageArea, group) {
+  return `${pageArea}:${group}`;
+}
+
+/** The numbers of the items a group was made of, its lyrics too. */
+function groupItems(group) {
+  const { items } = group;
+  const numbers = Array.isArray(items)
+    ? [...items]
+    : [
+        items.base,
+        ...(items.joined ?? []),
+        ...(items.support ?? []),
+        ...(items.vareia === undefined ? [] : [items.vareia]),
+      ];
+  return group.lyrics ? [...numbers, ...group.lyrics.items] : numbers;
+}
+
+function pageGroups(image, pageArea) {
+  return image?.groups?.find((page) => page.pageArea === pageArea)?.groups ?? [];
+}
+
+/**
+ * The group of an item that is an element in the editor: the one it starts,
+ * or else the first it is part of (an item can be in two).
+ */
+function groupOfItem(image, pageArea, item) {
+  const linked = pageGroups(image, pageArea).filter((group) =>
+    image.elements.has(groupKey(pageArea, group.group)),
+  );
+  return (
+    linked.find((group) => !Array.isArray(group.items) && group.items.base === item) ??
+    linked.find((group) => groupItems(group).includes(item)) ??
+    null
+  );
+}
+
+/** The groups of a page that are selected in the editor. */
+function selectedGroups(pageArea) {
+  return pageGroups(current, pageArea).filter((group) =>
+    editorGroups.includes(groupKey(pageArea, group.group)),
+  );
+}
+
+/** Selects the element of the group of a box in the editor, or nothing. */
+async function selectInEditor(value) {
+  const image = current;
+  const documentId = documents.get(image?.id);
+  if (documentId === undefined || !image.elements) {
+    return;
+  }
+  const group = value && groupOfItem(image, value.pageArea, value.item);
+  const elementRef = group && image.elements.get(groupKey(value.pageArea, group.group));
+  try {
+    await neanes.editor.select(documentId, elementRef ? [elementRef] : []);
+  } catch (error) {
+    setStatus(`Not selected in Neanes: ${describe(error)}`, true);
+  }
+}
+
+neanes.editor.onSelectionChange(({ documentId, elementRefs = [] }) => {
+  const image = current;
+  editorGroups =
+    image?.groupOfElement && documentId === documents.get(image.id)
+      ? elementRefs.map((ref) => image.groupOfElement.get(ref)).filter(Boolean)
+      : [];
+  if (step !== Step.RESULT) {
+    return;
+  }
+  // A box being corrected that is hidden now is let go.
+  if (
+    selection &&
+    editorGroups.length > 0 &&
+    !selectedGroups(selection.pageArea).some((group) => groupItems(group).includes(selection.item))
+  ) {
+    select(null);
+  } else {
+    drawResult();
+  }
+});
 
 /** Sends the result, then shows `status` with how it went. */
 async function sendAndReport(image, status, isError = false) {
@@ -971,7 +1071,14 @@ function drawResult() {
     const page = result?.pages.find((candidate) => candidate.page_area === view.page.page_area);
     if (page) {
       const selected = selection?.pageArea === page.page_area ? selection.item : null;
-      drawBoxes(view.boxes, page, { labels, showLines, selected });
+      const groups = selectedGroups(page.page_area);
+      drawBoxes(view.boxes, page, {
+        labels,
+        showLines,
+        selected,
+        shown: editorGroups.length > 0 ? new Set(groups.flatMap(groupItems)) : null,
+        groupBoxes: groups.map((group) => group.box),
+      });
     } else {
       view.boxes.replaceChildren();
     }
@@ -979,11 +1086,13 @@ function drawResult() {
 }
 
 function clickBoxes(event, view) {
-  if (step !== Step.RESULT || tool !== 'select' || isPanning()) {
+  if (step !== Step.RESULT || tool !== 'select' || isPanning(event)) {
     return;
   }
   const box = event.target.closest('[data-item]');
-  select(box ? { pageArea: view.page.page_area, item: Number(box.dataset.item) } : null);
+  const value = box ? { pageArea: view.page.page_area, item: Number(box.dataset.item) } : null;
+  select(value);
+  selectInEditor(value);
 }
 
 function select(value) {
@@ -996,10 +1105,16 @@ function select(value) {
   }
 }
 
-document.getElementById('item-close').addEventListener('click', () => select(null));
+/** Lets go of the box, here and in the editor. */
+function deselect() {
+  select(null);
+  selectInEditor(null);
+}
+
+document.getElementById('item-close').addEventListener('click', deselect);
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && selection) {
-    select(null);
+  if (event.key === 'Escape' && (selection || editorGroups.length > 0)) {
+    deselect();
   }
 });
 

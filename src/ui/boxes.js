@@ -96,9 +96,15 @@ export function createBoxLayer(page) {
 
 /**
  * Draws a recognized page: its lines if `showLines`, then its items, the
- * larger first so that a small box in a large one can be clicked.
+ * larger first so that a small box in a large one can be clicked. With
+ * `shown` (a Set of item numbers), the other items are hidden but can still be
+ * clicked, and `groupBoxes` are outlined: the groups selected in the editor.
  */
-export function drawBoxes(svg, page, { labels, showLines, selected }) {
+export function drawBoxes(
+  svg,
+  page,
+  { labels, showLines, selected, shown = null, groupBoxes = [] },
+) {
   svg.setAttribute('viewBox', `0 0 ${page.width} ${page.height}`);
   const children = [];
   if (showLines) {
@@ -111,12 +117,18 @@ export function drawBoxes(svg, page, { labels, showLines, selected }) {
       }
     }
   }
+  for (const [x, y, w, h] of groupBoxes) {
+    children.push(
+      element('rect', { class: 'group', x: x - 6, y: y - 6, width: w + 13, height: h + 13 }),
+    );
+  }
   const items = [...page.items].sort((a, b) => b.box[2] * b.box[3] - a.box[2] * a.box[3]);
   for (const item of items) {
     const [x, y, w, h] = item.box;
+    const hidden = shown !== null && !shown.has(item.item) ? ' hidden' : '';
     // A box covers its last pixels too, as the OCR app draws it.
     const rect = element('rect', {
-      class: `box ${itemClass(item)}`,
+      class: `box ${itemClass(item)}${hidden}`,
       x,
       y,
       width: w + 1,

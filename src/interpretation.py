@@ -9,6 +9,7 @@ from neumes import (
     TimeNeume,
     VocalExpressionNeume,
 )
+from analysis_models import Circle, Rect
 from ocr import ContourMatch, PageAnalysis
 from segmentation import Segmentation
 
@@ -256,20 +257,24 @@ def interpret_page_analysis(analysis: PageAnalysis, options: InterpretationOptio
                 i += 1
                 continue
 
-            # Apply modifiers
-            apply_antikenoma(e, g)
-            apply_gorgon(e, g)
-            apply_digorgon(e, g)
-            apply_trigorgon(e, g)
-            apply_apli(e, g)
-            apply_klasma(e, g)
-            apply_fthora(e, g)
-            apply_accidental(e, g)
-            apply_psifiston(e, g)
-            apply_heteron(e, g)
-            apply_homalon(e, g)
-            apply_endofonon(e, g, analysis.segmentation)
-            apply_stavros(e, g)
+            # Apply modifiers, over all the groups of the note
+            m = joined_group(g, e.joined_groups)
+            if m is not g:
+                # The signs of the joined groups haven't been checked yet
+                apply_sanity_checks(m, analysis.segmentation)
+            apply_antikenoma(e, m)
+            apply_gorgon(e, m)
+            apply_digorgon(e, m)
+            apply_trigorgon(e, m)
+            apply_apli(e, m)
+            apply_klasma(e, m)
+            apply_fthora(e, m)
+            apply_accidental(e, m)
+            apply_psifiston(e, m)
+            apply_heteron(e, m)
+            apply_homalon(e, m)
+            apply_endofonon(e, m, analysis.segmentation)
+            apply_stavros(e, m)
 
             if vareia is not None:
                 e.vareia = True
@@ -326,6 +331,35 @@ def join(e: InterpretedNeumeGroup, g: NeumeGroup, other: NeumeGroup):
     """Combines the next group into g, the group of e."""
     g.support.extend(other.support)
     e.joined_groups.append(other)
+
+
+def joined_group(g: NeumeGroup, joined: list[NeumeGroup]) -> NeumeGroup:
+    """
+    The group that the signs of a note made of several groups go with: its base
+    spans the bases of them all, so that a sign over any of them is found, such
+    as the klasma over the elafron of a running elafron. It has the support of
+    g, which has the others' too (see join).
+    """
+    if not joined:
+        return g
+    bases = [g.base, *(other.base for other in joined)]
+    left = min(b.bounding_rect.x for b in bases)
+    top = min(b.bounding_rect.y for b in bases)
+    right = max(b.bounding_rect.x + b.bounding_rect.w for b in bases)
+    bottom = max(b.bounding_rect.y + b.bounding_rect.h for b in bases)
+    base = AugmentedContourMatch(g.base)
+    base.bounding_rect = Rect((left, top, right - left, bottom - top))
+    base.bounding_circle = Circle(
+        (
+            ((left + right) / 2, (top + bottom) / 2),
+            max(right - left, bottom - top) / 2,
+        )
+    )
+    result = NeumeGroup()
+    result.line = g.line
+    result.base = base
+    result.support = g.support
+    return result
 
 
 def touches_baseline(match: ContourMatch, baseline: float) -> bool:
