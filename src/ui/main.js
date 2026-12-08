@@ -1,15 +1,29 @@
 // The OCR app's steps for one image: crop and preprocess it, paint what to
-// ignore or keep as faint strokes, then recognize it. The OCR app runs as this
-// plugin's backend (manifest.json); window.neanes is the bridge.
+// ignore or keep as faint strokes, then recognize it and correct what it
+// found. The OCR app runs as this plugin's backend (manifest.json);
+// window.neanes is the bridge.
+import {
+  createBoxLayer,
+  currentChoice,
+  drawBoxes,
+  isLeftOut,
+  MIN_CONFIDENCE,
+  percent,
+} from './boxes.js';
+import { Chooser } from './chooser.js';
 import { CropBox } from './cropbox.js';
+import { IGNORE, Labels, LYRIC } from './labels.js';
 import { Mask, MaskValue } from './mask.js';
 import { grayToRgba, OcrClient, OcrError, Request } from './protocol.js';
 
 const status = document.getElementById('status');
 const list = document.getElementById('images');
+const stageArea = document.getElementById('stage-area');
 const stage = document.getElementById('stage');
 const optionsForm = document.getElementById('options');
+const resultOptions = document.getElementById('result-options');
 const brushes = document.getElementById('brushes');
+const selectTool = document.getElementById('select-tool');
 const brushSize = document.getElementById('brush-size');
 const stepsBar = document.getElementById('steps');
 const previousButton = document.getElementById('previous');
@@ -56,10 +70,39 @@ function hint(text) {
   return p;
 }
 
+// --- Names of the labels ------------------------------------------------------
+// Neanes names the neumes in its own language; they follow it when it changes.
+
+const labels = new Labels();
+
+async function loadNeumeNames() {
+  // An older Neanes has no names to give: the labels are shown as they are.
+  if (!neanes.i18n) {
+    return;
+  }
+  try {
+    labels.names = (await neanes.i18n.neumeNames()).names;
+  } catch (error) {
+    console.warn(`No neume names from Neanes: ${error.message}`);
+    return;
+  }
+  if (step === Step.RESULT) {
+    drawResult();
+    showPanel();
+  }
+}
+
+neanes.i18n?.onLanguageChange(loadNeumeNames);
+
 // --- The image list ---------------------------------------------------------
 
+/** Loads the list again; resolves to the images, or null if it failed. */
 async function loadList() {
   setStatus('Loading images…');
+  const loading = document.createElement('li');
+  loading.className = 'loading';
+  loading.append(spinner(), 'Loading images…');
+  list.replaceChildren(loading);
   try {
     const hello = await connect();
     const { json } = await ocr.request(Request.REQUEST_IMAGE, { list: true });
@@ -67,10 +110,133 @@ async function loadList() {
     setStatus(
       `OCR ${hello.app_version}: ${json.images.length} image${json.images.length === 1 ? '' : 's'}`,
     );
+    return json.images;
   } catch (error) {
+    list.replaceChildren();
     setStatus(describe(error), true);
+    return null;
   }
 }
+
+// --- Adding images ------------------------------------------------------------
+// Each file is sent as data, one LOAD_IMAGE each, as the protocol takes one
+// image file per request. Then the first new image is opened.
+
+const addButton = document.getElementById('add-image');
+const fileInput = document.getElementById('image-files');
+
+addButton.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', async () => {
+  const files = [...fileInput.files];
+  fileInput.value = '';
+  if (files.length === 0) {
+    return;
+  }
+  addButton.disabled = true;
+  const added = [];
+  const failed = [];
+  try {
+    await connect();
+    for (const [i, file] of files.entries()) {
+      setStatus(`Adding ${file.name} (${i + 1}/${files.length})…`);
+      try {
+        const { json } = await ocr.request(
+          Request.LOAD_IMAGE,
+          { filename: file.name },
+          { data: new Uint8Array(await file.arrayBuffer()) },
+        );
+        added.push(...json.images);
+      } catch (error) {
+        failed.push(`${file.name}: ${describe(error)}`);
+      }
+    }
+  } catch (error) {
+    failed.push(describe(error));
+  } finally {
+    addButton.disabled = false;
+  }
+  const images = await loadList();
+  if (failed.length) {
+    // Left on screen: opening an image would replace the message.
+    setStatus(`Not added: ${failed.join('; ')}`, true);
+    return;
+  }
+  const first = added[0] && images?.find((image) => image.id === added[0].id);
+  if (first) {
+    openImage(first);
+  }
+});
+
+// --- Resizing the image list ----------------------------------------------------
+// Beside the pages, the splitter sets the list's width; above them, in a
+// narrow pane, its height. Each is kept for next time.
+
+const main = document.querySelector('main');
+const nav = document.querySelector('nav');
+const splitter = document.getElementById('splitter');
+const wideLayout = window.matchMedia('(min-width: 520px)');
+const MIN_LIST = 80;
+const MIN_PAGES = 150;
+
+for (const property of ['--nav-width', '--nav-height']) {
+  const saved = localStorage.getItem(`ocr${property}`);
+  if (saved) {
+    main.style.setProperty(property, saved);
+  }
+}
+
+function resizeList(size) {
+  const property = wideLayout.matches ? '--nav-width' : '--nav-height';
+  const room = wideLayout.matches ? main.clientWidth : main.clientHeight;
+  const value = `${Math.round(Math.min(Math.max(size, MIN_LIST), room - MIN_PAGES))}px`;
+  main.style.setProperty(property, value);
+  localStorage.setItem(`ocr${property}`, value);
+}
+
+function listSize() {
+  const bounds = nav.getBoundingClientRect();
+  return wideLayout.matches ? bounds.width : bounds.height;
+}
+
+function updateSplitter() {
+  splitter.setAttribute('aria-orientation', wideLayout.matches ? 'vertical' : 'horizontal');
+}
+wideLayout.addEventListener('change', updateSplitter);
+updateSplitter();
+
+splitter.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0) {
+    return;
+  }
+  event.preventDefault();
+  splitter.setPointerCapture(event.pointerId);
+  splitter.classList.add('dragging');
+  const start = { x: event.clientX, y: event.clientY, size: listSize() };
+  const move = (moveEvent) =>
+    resizeList(
+      start.size +
+        (wideLayout.matches ? moveEvent.clientX - start.x : moveEvent.clientY - start.y),
+    );
+  const end = () => {
+    splitter.classList.remove('dragging');
+    splitter.removeEventListener('pointermove', move);
+    splitter.removeEventListener('pointerup', end);
+    splitter.removeEventListener('pointercancel', end);
+  };
+  splitter.addEventListener('pointermove', move);
+  splitter.addEventListener('pointerup', end);
+  splitter.addEventListener('pointercancel', end);
+});
+
+splitter.addEventListener('keydown', (event) => {
+  const keys = wideLayout.matches
+    ? { ArrowLeft: -16, ArrowRight: 16 }
+    : { ArrowUp: -16, ArrowDown: 16 };
+  if (event.key in keys) {
+    event.preventDefault();
+    resizeList(listSize() + keys[event.key]);
+  }
+});
 
 function renderList(images) {
   list.replaceChildren(
@@ -112,45 +278,93 @@ const Step = Object.freeze({ CROP: 0, ADJUST: 1, RESULT: 2 });
 const steps = [
   { name: 'Crop and choose methods', next: 'Preprocess', show: showCrop },
   { name: 'Paint adjustments', next: 'Confirm and run OCR', show: showAdjust },
-  { name: 'Recognized', next: null, show: showResult },
+  { name: 'Correct the signs', next: null, show: showResult },
 ];
 
 /**
  * The image being worked on: its raw pixels, crop box, mask, the pages of its
- * last preprocessing and the last recognition.
+ * last preprocessing, the last recognition (`result`) and the corrections made
+ * to it since (`edits`).
  */
 let current = null;
 let step = Step.CROP;
+// `busy` while a step's own request runs; `updating` while the work queue
+// runs: strokes preprocessed, OCR run again, corrections (see `enqueue`).
 let busy = false;
+let updating = false;
+
+function setUpdating(value) {
+  updating = value;
+  stage.classList.toggle('updating', value);
+  updateStepsBar();
+  showPanel();
+}
 
 function setBusy(value) {
   busy = value;
   updateStepsBar();
 }
 
+/** Neanes' spinner: a turning circle-notch (style.css). */
+function spinner() {
+  const icon = document.createElement('neanes-icon');
+  icon.setAttribute('name', 'circle-notch');
+  icon.className = 'spinner';
+  return icon;
+}
+
 function updateStepsBar() {
+  const working = busy || updating;
   stepsBar.hidden = !current;
   stepName.textContent = `${step + 1}/${steps.length} · ${steps[step].name}`;
   previousButton.disabled = busy || step === Step.CROP;
   nextButton.hidden = steps[step].next === null;
-  nextButton.textContent = steps[step].next ?? '';
-  nextButton.disabled = busy;
+  // While the OCR app works, the step's button is greyed out and spins.
+  nextButton.replaceChildren(steps[step].next ?? '');
+  if (working) {
+    nextButton.prepend(spinner());
+  }
+  nextButton.setAttribute('aria-busy', String(working));
+  nextButton.disabled = working;
 }
 
 function goTo(value) {
   step = value;
   optionsForm.hidden = step !== Step.CROP;
-  brushes.hidden = step !== Step.ADJUST;
+  // The brushes stay for the last step, which can also select boxes.
+  brushes.hidden = step === Step.CROP;
+  selectTool.hidden = step !== Step.RESULT;
+  resultOptions.hidden = step !== Step.RESULT;
+  if (step === Step.RESULT) {
+    setTool('select');
+  } else if (tool === 'select') {
+    setTool('ignore');
+  }
+  stage.classList.toggle('zoomable', step !== Step.CROP);
+  selection = null;
   updateStepsBar();
   steps[step].show();
+  showPanel();
 }
 
 async function openImage(info) {
   for (const button of list.querySelectorAll('button')) {
     button.toggleAttribute('aria-current', Number(button.dataset.id) === info.id);
   }
-  const image = { id: info.id, info, raw: null, cropBox: null, mask: null, pages: [], result: null };
+  const image = {
+    id: info.id,
+    info,
+    raw: null,
+    cropBox: null,
+    mask: null,
+    pages: [],
+    result: null,
+    edits: [],
+  };
   current = image;
+  selection = null;
+  showPanel();
+  setZoom(1);
   stage.replaceChildren();
   stepsBar.hidden = true;
   setStatus(`Loading image #${info.id}…`);
@@ -189,10 +403,12 @@ nextButton.addEventListener('click', async () => {
       image.pages = await preprocess(image);
       setStatus(pagesStatus(image.pages));
     } else if (step === Step.ADJUST) {
-      await live.settled();
+      await settled();
       setStatus('Running OCR…');
       image.result = await recognize(image);
-      setStatus(resultStatus(image.result));
+      image.edits = [];
+      setStatus(`${resultStatus(image.result)}; sending to Neanes…`);
+      await sendAndReport(image, resultStatus(image.result));
     }
     if (current === image) {
       goTo(step + 1);
@@ -242,17 +458,34 @@ async function preprocess(image) {
   }));
 }
 
-function recognize(image) {
-  return ocr
-    .request(
+/** Autofill and Tesseract, as chosen below the brushes. */
+function recognitionFlags() {
+  return {
+    autofill: resultOptions.elements.autofill.checked,
+    lyrics: resultOptions.elements.lyrics.checked,
+  };
+}
+
+async function recognize(image) {
+  try {
+    const { json } = await ocr.request(
       Request.RECOGNIZE,
-      { ids: [image.id] },
+      { ids: [image.id], ...recognitionFlags() },
       {
         onProgress: ({ done, total, text }) =>
           setStatus(`${text ?? 'Running OCR'}… ${total ? `${done}/${total}` : ''}`),
       },
-    )
-    .then(({ json }) => json);
+    );
+    labels.labels = json.labels;
+    return json;
+  } catch (error) {
+    if (error.code === 'no_tesseract') {
+      // So that the next run works; the error says why.
+      resultOptions.elements.lyrics.checked = false;
+      saveResultOptions();
+    }
+    throw error;
+  }
 }
 
 function pagesStatus(pages) {
@@ -318,26 +551,37 @@ document.getElementById('reset-crop').addEventListener('click', () => current?.c
 
 // --- Step 2: paint adjustments ------------------------------------------------
 
+// The brushes; 'pan', which drags the page instead of painting; and, in the
+// last step, 'select', which selects boxes.
 let tool = 'ignore';
 const toolValues = { ignore: MaskValue.IGNORE, faint: MaskValue.FAINT, erase: MaskValue.NONE };
 
+function setTool(name) {
+  tool = name;
+  for (const button of brushes.querySelectorAll('[data-tool]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.tool === name));
+  }
+  stage.classList.toggle('selecting', name === 'select');
+  updatePanning();
+}
+
 for (const button of brushes.querySelectorAll('[data-tool]')) {
-  button.addEventListener('click', () => {
-    tool = button.dataset.tool;
-    for (const other of brushes.querySelectorAll('[data-tool]')) {
-      other.setAttribute('aria-pressed', String(other === button));
-    }
-  });
+  button.addEventListener('click', () => setTool(button.dataset.tool));
+}
+
+/** After the mask changed: preprocess again, and in the last step run OCR. */
+function maskChanged() {
+  redrawOverlays();
+  refresh({ preprocess: true });
 }
 
 document.getElementById('undo').addEventListener('click', undo);
 document.getElementById('clear').addEventListener('click', () => {
   current.mask.clear();
-  redrawOverlays();
-  live.refresh();
+  maskChanged();
 });
 document.addEventListener('keydown', (event) => {
-  if (step === Step.ADJUST && (event.ctrlKey || event.metaKey) && event.key === 'z') {
+  if (step !== Step.CROP && (event.ctrlKey || event.metaKey) && event.key === 'z') {
     event.preventDefault();
     undo();
   }
@@ -345,16 +589,18 @@ document.addEventListener('keydown', (event) => {
 
 function undo() {
   if (current.mask.undo()) {
-    redrawOverlays();
-    live.refresh();
+    maskChanged();
   }
 }
 
-/** The page views of the adjust step: {page, canvas, overlay, toPage}. */
+/** The page views of the last two steps: {page, canvas, overlay, boxes, toPage}. */
 let views = [];
 
 function showAdjust() {
   showPages(current.pages);
+  for (const view of views) {
+    view.boxes.replaceChildren();
+  }
 }
 
 function showPages(pages) {
@@ -381,10 +627,12 @@ function showPages(pages) {
       overlay.className = 'overlay';
       overlay.width = page.width;
       overlay.height = page.height;
-      frame.append(canvas, overlay);
-      const view = { page, canvas, overlay, frame };
+      const boxes = createBoxLayer(page);
+      frame.append(canvas, overlay, boxes);
+      const view = { page, canvas, overlay, boxes, frame };
       setTransform(view, page);
       overlay.addEventListener('pointerdown', (event) => paint(event, view));
+      boxes.addEventListener('click', (event) => clickBoxes(event, view));
       return view;
     });
     stage.replaceChildren(...views.map((view) => figure(view.frame, view.page.page_area)));
@@ -422,7 +670,8 @@ function redrawOverlays() {
 }
 
 function paint(event, view) {
-  if (event.button !== 0) {
+  // Other buttons, the hand tool and Space+drag pan (see below).
+  if (event.button !== 0 || isPanning() || tool === 'select') {
     return;
   }
   event.preventDefault();
@@ -449,66 +698,540 @@ function paint(event, view) {
     overlay.removeEventListener('pointermove', move);
     overlay.removeEventListener('pointerup', end);
     overlay.removeEventListener('pointercancel', end);
-    live.refresh();
+    refresh({ preprocess: true });
   };
   overlay.addEventListener('pointermove', move);
   overlay.addEventListener('pointerup', end);
   overlay.addEventListener('pointercancel', end);
 }
 
-/**
- * Preprocesses again after each stroke. Strokes made while a request runs are
- * sent together once it is answered, so that the page never falls behind.
- */
-const live = (() => {
-  let running = null;
-  let again = false;
-  return {
-    refresh() {
-      if (running) {
-        again = true;
-        return;
-      }
-      const image = current;
-      setStatus('Updating…');
-      running = preprocess(image)
-        .then((pages) => {
-          image.pages = pages;
-          if (current === image && step === Step.ADJUST) {
-            showPages(pages);
-            setStatus(pagesStatus(pages));
-          }
-        })
-        .catch((error) => setStatus(describe(error), true))
-        .finally(() => {
-          running = null;
-          if (again) {
-            again = false;
-            live.refresh();
-          }
-        });
-    },
-    /** Waits for the strokes so far to be preprocessed. */
-    async settled() {
-      while (running) {
-        await running;
-      }
-    },
-  };
-})();
+// --- Zoom and pan in the last two steps --------------------------------------
+// Zoom is relative to fitting the pane's width. The wheel (or a pinch) zooms
+// about the pointer. Dragging with the hand tool, with Space held, or with the
+// middle button pans.
 
-// --- Step 3: recognized -------------------------------------------------------
+function canZoom() {
+  return step !== Step.CROP && current !== null;
+}
+
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 12;
+const ZOOM_STEP = 1.25;
+const zoomLabel = document.getElementById('zoom-fit');
+let zoom = 1;
+let spaceHeld = false;
+
+/** `anchor` is a point in the window that stays put; the pane's center by default. */
+function setZoom(value, anchor) {
+  value = Math.min(Math.max(value, MIN_ZOOM), MAX_ZOOM);
+  const bounds = stage.getBoundingClientRect();
+  const ax = (anchor?.x ?? bounds.left + stage.clientWidth / 2) - bounds.left;
+  const ay = (anchor?.y ?? bounds.top + stage.clientHeight / 2) - bounds.top;
+  const x = stage.scrollLeft + ax;
+  const y = stage.scrollTop + ay;
+  const ratio = value / zoom;
+  zoom = value;
+  stage.style.setProperty('--zoom', String(zoom));
+  stage.scrollLeft = x * ratio - ax;
+  stage.scrollTop = y * ratio - ay;
+  zoomLabel.textContent = zoom === 1 ? 'Fit' : `${Math.round(zoom * 100)}%`;
+  document.getElementById('zoom-out').disabled = zoom <= MIN_ZOOM;
+  document.getElementById('zoom-in').disabled = zoom >= MAX_ZOOM;
+}
+
+document.getElementById('zoom-in').addEventListener('click', () => setZoom(zoom * ZOOM_STEP));
+document.getElementById('zoom-out').addEventListener('click', () => setZoom(zoom / ZOOM_STEP));
+zoomLabel.addEventListener('click', () => setZoom(1));
+
+stage.addEventListener(
+  'wheel',
+  (event) => {
+    if (!canZoom() || event.deltaY === 0) {
+      return;
+    }
+    // Instead of scrolling; with Ctrl, also instead of zooming the page.
+    event.preventDefault();
+    const factor = Math.exp(-event.deltaY * (event.deltaMode === 1 ? 0.05 : 0.002));
+    setZoom(zoom * factor, { x: event.clientX, y: event.clientY });
+  },
+  { passive: false },
+);
+
+function isPanning() {
+  return tool === 'pan' || spaceHeld;
+}
+
+function updatePanning() {
+  stage.classList.toggle('panning', isPanning());
+}
+
+// Holding Space pans for as long as it is held, whichever tool is chosen.
+document.addEventListener('keydown', (event) => {
+  // Not while typing, such as in the search of the label list.
+  if (event.code === 'Space' && canZoom() && !event.target.matches('input, textarea')) {
+    event.preventDefault(); // no scrolling, no pressing a focused button
+    spaceHeld = true;
+    updatePanning();
+  }
+});
+document.addEventListener('keyup', (event) => {
+  if (event.code === 'Space') {
+    if (spaceHeld) {
+      event.preventDefault(); // a focused button is pressed on keyup
+    }
+    spaceHeld = false;
+    updatePanning();
+  }
+});
+window.addEventListener('blur', () => {
+  spaceHeld = false;
+  updatePanning();
+});
+
+stage.addEventListener('pointerdown', (event) => {
+  if (!canZoom() || !(event.button === 1 || (event.button === 0 && isPanning()))) {
+    return;
+  }
+  event.preventDefault(); // also no middle-button autoscroll
+  stage.setPointerCapture(event.pointerId);
+  stage.classList.add('dragging');
+  const start = { x: event.clientX, y: event.clientY, left: stage.scrollLeft, top: stage.scrollTop };
+  const move = (moveEvent) => {
+    stage.scrollLeft = start.left - (moveEvent.clientX - start.x);
+    stage.scrollTop = start.top - (moveEvent.clientY - start.y);
+  };
+  const end = () => {
+    stage.classList.remove('dragging');
+    stage.removeEventListener('pointermove', move);
+    stage.removeEventListener('pointerup', end);
+    stage.removeEventListener('pointercancel', end);
+  };
+  stage.addEventListener('pointermove', move);
+  stage.addEventListener('pointerup', end);
+  stage.addEventListener('pointercancel', end);
+});
+
+// --- The work queue -----------------------------------------------------------
+// What runs while the user goes on painting or correcting: preprocessing after
+// a stroke, OCR run again, corrections. One task at a time, so that each works
+// on what the one before left.
+
+let queue = Promise.resolve();
+let queued = 0;
+
+function enqueue(task) {
+  queued++;
+  setUpdating(true);
+  const run = queue
+    .then(task)
+    .catch((error) => setStatus(describe(error), true))
+    .finally(() => {
+      queued--;
+      if (queued === 0) {
+        setUpdating(false);
+      }
+    });
+  queue = run;
+  return run;
+}
+
+/** Waits for the queue to be done. */
+async function settled() {
+  while (queued) {
+    await queue;
+  }
+}
+
+/** The refresh that waits for its turn, which more strokes join. */
+let waiting = null;
+
+/**
+ * Runs `preprocess` (after the mask changed) or `recognize` (after the options
+ * of the OCR changed) again. Strokes made meanwhile are sent together, so the
+ * page never falls behind. In the last step, preprocessing is followed by
+ * the OCR, edge detection and all.
+ */
+function refresh({ preprocess = false, recognize = false }) {
+  if (waiting?.image === current) {
+    waiting.preprocess ||= preprocess;
+    waiting.recognize ||= recognize;
+    return;
+  }
+  const job = { image: current, preprocess, recognize };
+  waiting = job;
+  enqueue(async () => {
+    if (waiting === job) {
+      waiting = null;
+    }
+    if (current === job.image) {
+      await runRefresh(job);
+    }
+  });
+}
+
+async function runRefresh({ image, preprocess: again, recognize: recognizeAgain }) {
+  if (again) {
+    setStatus('Updating…');
+    image.pages = await preprocess(image);
+    // Its boxes, and the corrections of them, are of the old page.
+    image.result = null;
+    image.edits = [];
+    if (current !== image) {
+      return;
+    }
+    if (step === Step.ADJUST) {
+      showPages(image.pages);
+    }
+    setStatus(pagesStatus(image.pages));
+  }
+  if (step !== Step.RESULT || !(again || recognizeAgain) || current !== image) {
+    return;
+  }
+  setStatus('Running OCR…');
+  const result = await recognize(image);
+  // The same page gives the same boxes, and so the same items: what was
+  // corrected is corrected again. Not remembered twice.
+  for (const edit of image.edits) {
+    try {
+      const { json } = await setItem(image, edit, false);
+      applyChanges(result, json.changed);
+    } catch (error) {
+      console.warn(`Correction of #${edit.item} not made again: ${error.message}`);
+    }
+  }
+  image.result = result;
+  if (current === image && step === Step.RESULT) {
+    showResult();
+    // New boxes have new numbers; the same boxes keep theirs.
+    select(again ? null : selection);
+  }
+  await sendAndReport(image, resultStatus(result));
+}
+
+// --- The score in Neanes --------------------------------------------------------
+// Each time the OCR runs in the last step, the app puts the signs together into
+// notes (GET_RESULT) and the whole result goes to the editor, where it replaces
+// the score of the image's document. Each image has a document of its own,
+// made the first time; one that was closed is made again.
+
+/** The Neanes document of each image, by image id. */
+const documents = new Map();
+
+async function sendToEditor(image) {
+  const { json } = await ocr.request(Request.GET_RESULT, { ids: [image.id] });
+  const { info } = image;
+  const answer = await neanes.editor.importOcr(json, {
+    documentId: documents.get(image.id) ?? null,
+    title: info.page === null ? info.filename : `${info.filename} (${info.page + 1})`,
+  });
+  documents.set(image.id, answer.documentId);
+  return answer;
+}
+
+/** Sends the result, then shows `status` with how it went. */
+async function sendAndReport(image, status, isError = false) {
+  try {
+    const { elementCount, created } = await sendToEditor(image);
+    setStatus(
+      `${status}; ${created ? 'made a score of' : 'score updated with'} ${elementCount} elements`,
+      isError,
+    );
+  } catch (error) {
+    setStatus(`${status}; not sent to Neanes: ${describe(error)}`, true);
+  }
+}
+
+// --- Step 3: correct the signs ------------------------------------------------
+// The boxes of what was found are drawn over the page; what each one is shows
+// in its tooltip. Clicking one with the select tool opens the panel to correct
+// it, as the OCR app's "Selected item" does. Each correction runs autofill and
+// Tesseract again on the page; a stroke of a brush runs it all again.
+
+const panel = document.getElementById('item-panel');
+const itemTitle = document.getElementById('item-title');
+const itemState = document.getElementById('item-state');
+const itemModel = document.getElementById('item-model');
+const sureButton = document.getElementById('item-sure');
+const chooser = new Chooser(document.getElementById('item-choice'), choose);
+
+/** {pageArea, item} of the selected box, or null. */
+let selection = null;
+/** GET_SUGGESTIONS for the selection, once it is answered. */
+let suggestions = null;
 
 function showResult() {
-  stage.replaceChildren(
-    ...current.pages.map((page) => {
-      const frame = document.createElement('div');
-      frame.className = 'frame';
-      frame.append(pageCanvas(page));
-      return figure(frame, page.page_area);
-    }),
-  );
+  showPages(current.pages);
+  drawResult();
 }
+
+function drawResult() {
+  const result = current?.result;
+  const showLines = resultOptions.elements.lines.checked;
+  for (const view of views) {
+    const page = result?.pages.find((candidate) => candidate.page_area === view.page.page_area);
+    if (page) {
+      const selected = selection?.pageArea === page.page_area ? selection.item : null;
+      drawBoxes(view.boxes, page, { labels, showLines, selected });
+    } else {
+      view.boxes.replaceChildren();
+    }
+  }
+}
+
+function clickBoxes(event, view) {
+  if (step !== Step.RESULT || tool !== 'select' || isPanning()) {
+    return;
+  }
+  const box = event.target.closest('[data-item]');
+  select(box ? { pageArea: view.page.page_area, item: Number(box.dataset.item) } : null);
+}
+
+function select(value) {
+  selection = value;
+  suggestions = null;
+  drawResult();
+  showPanel();
+  if (value) {
+    loadSuggestions(value);
+  }
+}
+
+document.getElementById('item-close').addEventListener('click', () => select(null));
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && selection) {
+    select(null);
+  }
+});
+
+function selectedItem() {
+  const page = current?.result?.pages.find(
+    (candidate) => candidate.page_area === selection?.pageArea,
+  );
+  return page?.items.find((item) => item.item === selection.item) ?? null;
+}
+
+async function loadSuggestions(wanted) {
+  const image = current;
+  try {
+    const { json } = await ocr.request(Request.GET_SUGGESTIONS, {
+      id: image.id,
+      page_area: wanted.pageArea,
+      item: wanted.item,
+      limit: 3,
+    });
+    if (selection === wanted) {
+      suggestions = json;
+      showPanel();
+    }
+  } catch (error) {
+    // Without the memory there are no suggestions; the list still works.
+    if (selection === wanted) {
+      suggestions = { suggestions: [], predicted: null };
+      showPanel();
+      setStatus(`No suggestions: ${describe(error)}`, true);
+    }
+  }
+}
+
+// The panel covers the bottom of the pages; they can scroll from under it.
+new ResizeObserver(() =>
+  stageArea.style.setProperty('--panel-height', `${panel.hidden ? 0 : panel.offsetHeight}px`),
+).observe(panel);
+
+function showPanel() {
+  const item = step === Step.RESULT && selection ? selectedItem() : null;
+  panel.hidden = item === null;
+  stageArea.classList.toggle('has-panel', item !== null);
+  if (item === null) {
+    chooser.close();
+    return;
+  }
+
+  const [x, y, w, h] = item.box;
+  if (item.kind === 'lyric') {
+    itemTitle.textContent = `Removed region #${item.item}`;
+    const lines = [`At ${x}, ${y} (${w} × ${h}), removed as: ${item.reasons.join(', ')}`];
+    if (item.text !== undefined) {
+      lines.push(`Text: ${item.text} (${percent(item.confidence)})`);
+    }
+    itemState.textContent = lines.join('\n');
+  } else {
+    itemTitle.textContent = `Detection #${item.item}, line ${item.line}`;
+    itemState.textContent = describeSignState(item);
+  }
+
+  // A region's prediction comes with its suggestions.
+  const prediction = item.kind === 'lyric' ? suggestions?.predicted : item.predicted;
+  itemModel.className = '';
+  if (prediction === undefined) {
+    itemModel.textContent = 'Model: …';
+  } else if (prediction === null) {
+    itemModel.textContent = 'Model: no prediction (not a detectable shape)';
+  } else {
+    itemModel.textContent = `Model: ${labels.name(prediction.label)} ${percent(prediction.confidence)}`;
+    itemModel.className = `prediction ${confidenceClass(prediction.confidence)}`;
+  }
+
+  const sections = labels.sections();
+  if (suggestions?.suggestions.length) {
+    const texts = new Map(
+      sections.flatMap((section) => section.options).map((option) => [option.value, option.text]),
+    );
+    sections.unshift({
+      title: 'Suggested',
+      className: 'suggested',
+      options: suggestions.suggestions.map((suggestion) => ({
+        value: suggestion.label,
+        text: texts.get(suggestion.label) ?? labels.name(suggestion.label),
+        hint: `Looks like ${suggestion.from_user ? 'one of your corrections' : 'a known sign'} (similarity ${suggestion.similarity.toFixed(2)})`,
+      })),
+    });
+  }
+  chooser.setSections(sections);
+  const choice = currentChoice(item);
+  chooser.setValue(choice, labels.name(choice));
+  chooser.disabled = updating;
+  sureButton.disabled = updating || !needsConfirmation(item);
+}
+
+function describeSignState(item) {
+  if (item.kind === 'ignored') {
+    return 'Ignored by you';
+  }
+  if (item.label === null) {
+    return 'Not classified';
+  }
+  if (item.set_by === 'user') {
+    return 'Set by you (100%)';
+  }
+  if (item.set_by === 'memory') {
+    return `Filled in from your corrections (similarity ${item.similarity.toFixed(2)})`;
+  }
+  if (isLeftOut(item)) {
+    return `Left out of the notes: ${percent(item.confidence)} is not above ${percent(MIN_CONFIDENCE)}`;
+  }
+  return `Kept (${percent(item.confidence)})`;
+}
+
+function confidenceClass(confidence) {
+  if (confidence <= MIN_CONFIDENCE) {
+    return 'low';
+  }
+  return confidence >= 0.9 ? 'high' : 'kept';
+}
+
+/** Whether "I'm sure" would change something: unsure, left out or removed. */
+function needsConfirmation(item) {
+  if (item.kind === 'lyric') {
+    return Boolean(suggestions?.predicted);
+  }
+  if (item.kind === 'ignored') {
+    return item.predicted !== null;
+  }
+  if (item.set_by === 'memory') {
+    return true;
+  }
+  return item.label !== null && item.confidence < 1 && isLeftOut(item);
+}
+
+function choose(value) {
+  const item = selectedItem();
+  if (item === null || value === currentChoice(item)) {
+    return;
+  }
+  if (value === LYRIC) {
+    correct({ action: 'lyric' });
+  } else if (value === IGNORE) {
+    correct({ action: 'ignore' });
+  } else {
+    correct({ action: 'label', label: value });
+  }
+}
+
+sureButton.addEventListener('click', () => correct({ action: 'confirm' }));
+
+function setItem(image, edit, remember) {
+  return ocr.request(Request.SET_ITEM, {
+    id: image.id,
+    page_area: edit.pageArea,
+    item: edit.item,
+    action: edit.action,
+    label: edit.label,
+    remember,
+    ...recognitionFlags(),
+  });
+}
+
+/** Puts the items SET_ITEM changed into the result; returns their numbers. */
+function applyChanges(result, changed) {
+  for (const { id, page_area: pageArea, ...item } of changed) {
+    const page = result.pages.find((candidate) => candidate.page_area === pageArea);
+    const index = page.items.findIndex((candidate) => candidate.item === item.item);
+    if (index < 0) {
+      page.items.push(item);
+    } else {
+      page.items[index] = item;
+    }
+  }
+  return changed.map((item) => item.item);
+}
+
+/** Corrects the selected item, then autofill and Tesseract run again. */
+function correct(action) {
+  const image = current;
+  const edit = { ...selection, ...action };
+  enqueue(async () => {
+    if (current !== image || image.result === null) {
+      return;
+    }
+    setStatus(`Correcting #${edit.item}…`);
+    const { json } = await setItem(image, edit, true);
+    image.edits.push(edit);
+    const others = applyChanges(image.result, json.changed).filter((n) => n !== edit.item);
+    const parts = [`Corrected #${edit.item}`];
+    if (others.length) {
+      parts.push(`${others.length} more changed by autofill and lyrics`);
+    }
+    if (json.memory_error) {
+      parts.push(`not remembered: ${json.memory_error}`);
+    }
+    if (current === image && step === Step.RESULT) {
+      // Again for the new label: its suggestions are different.
+      select(selection?.item === edit.item ? selection : null);
+    }
+    await sendAndReport(image, parts.join('; '), Boolean(json.memory_error));
+  });
+}
+
+// --- Options of the OCR ---------------------------------------------------------
+
+const RESULT_OPTIONS_KEY = 'ocr-result-options';
+
+function saveResultOptions() {
+  const values = {};
+  for (const input of resultOptions.elements) {
+    values[input.name] = input.checked;
+  }
+  localStorage.setItem(RESULT_OPTIONS_KEY, JSON.stringify(values));
+}
+
+for (const [name, checked] of Object.entries(
+  JSON.parse(localStorage.getItem(RESULT_OPTIONS_KEY) ?? '{}'),
+)) {
+  if (resultOptions.elements[name]) {
+    resultOptions.elements[name].checked = checked;
+  }
+}
+
+resultOptions.addEventListener('change', (event) => {
+  saveResultOptions();
+  if (event.target.name === 'lines') {
+    drawResult();
+  } else if (step === Step.RESULT && current?.result) {
+    refresh({ recognize: true });
+  }
+});
 
 document.getElementById('refresh').addEventListener('click', loadList);
 loadList();
+loadNeumeNames();

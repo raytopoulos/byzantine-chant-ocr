@@ -253,7 +253,10 @@ entry for each, in that order. Its boxes are on the preprocessed page, which is
   or recognized again.
 - `labels` are the labels a sign can be given: `{model: [...], neanes: {title:
   [...]}}`, the model's classes and the Neanes signs it has no class for, as in
-  the app's list.
+  the app's list. Two more fields tell what they are in Neanes: `neanes_ids`
+  `{class: id}` gives the Neanes ID (an SBMuFL glyph name) of each class that has
+  one, and `groups` `{title: [id, ...]}` lists all the Neanes IDs by kind, whether
+  the model has a class for them or not.
 
 An **item** is a box on the page, either a sign or a removed region:
 

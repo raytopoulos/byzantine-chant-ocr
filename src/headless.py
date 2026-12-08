@@ -962,12 +962,15 @@ def describe_items(page) -> list[dict]:
 
 
 def describe_labels(metadata) -> dict:
-    """The labels a sign can be given, as in the app's list."""
-    from neanes_labels import extra_labels
+    """The labels a sign can be given, as in the app's list, and the Neanes
+    sign each of the model's classes is."""
+    from neanes_labels import NEANES_LABELS, extra_labels, neanes_ids
 
     return {
         "model": sorted(metadata.classes),
         "neanes": extra_labels(metadata.classes),
+        "neanes_ids": neanes_ids(metadata.classes),
+        "groups": NEANES_LABELS,
     }
 
 

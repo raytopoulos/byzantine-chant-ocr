@@ -11,12 +11,21 @@
   <body>
     <header>
       <span id="status" role="status">Starting the OCR app…</span>
-      <button id="refresh" type="button" title="Reload the image list">⟳</button>
+      <button id="refresh" type="button" class="icon" title="Reload the image list" aria-label="Reload the image list">
+        <neanes-icon name="arrow-clockwise"></neanes-icon>
+      </button>
     </header>
     <main>
       <nav aria-label="Images">
         <ul id="images"></ul>
+        <div class="nav-footer">
+          <button id="add-image" type="button" title="Add images to the OCR app">
+            <neanes-icon name="plus"></neanes-icon> Add image
+          </button>
+          <input id="image-files" type="file" accept="image/*" multiple hidden />
+        </div>
       </nav>
+      <div id="splitter" role="separator" tabindex="0" aria-label="Resize the image list"></div>
       <section id="workspace">
         <div id="tools">
           <form id="options" hidden>
@@ -38,19 +47,79 @@
                 size <input type="number" name="close_size" min="2" max="99" value="2" />
               </label>
             </span>
-            <button id="reset-crop" type="button">Whole page</button>
+            <button id="reset-crop" type="button" class="icon" title="Whole page" aria-label="Whole page">
+              <neanes-icon name="selection-all"></neanes-icon>
+            </button>
           </form>
           <div id="brushes" role="toolbar" aria-label="Brushes" hidden>
-            <button type="button" data-tool="ignore" aria-pressed="true">Ignore</button>
-            <button type="button" data-tool="faint" aria-pressed="false">Faint strokes</button>
-            <button type="button" data-tool="erase" aria-pressed="false">Erase</button>
-            <label>Size <input id="brush-size" type="range" min="4" max="150" value="30" /></label>
-            <button id="undo" type="button">Undo</button>
-            <button id="clear" type="button">Clear</button>
+            <button id="select-tool" type="button" class="icon" data-tool="select" aria-pressed="false" title="Select a box to correct it" aria-label="Select">
+              <neanes-icon name="cursor"></neanes-icon>
+            </button>
+            <button type="button" class="icon" data-tool="ignore" aria-pressed="true" title="Ignore: make it paper" aria-label="Ignore">
+              <neanes-icon name="prohibit" weight="bold" class="ignore"></neanes-icon>
+            </button>
+            <button type="button" class="icon" data-tool="faint" aria-pressed="false" title="Keep faint strokes" aria-label="Faint strokes">
+              <neanes-icon name="pencil-simple" weight="bold" class="faint"></neanes-icon>
+            </button>
+            <button type="button" class="icon" data-tool="erase" aria-pressed="false" title="Erase" aria-label="Erase">
+              <neanes-icon name="eraser"></neanes-icon>
+            </button>
+            <button type="button" class="icon" data-tool="pan" aria-pressed="false" title="Pan (or hold Space)" aria-label="Pan">
+              <neanes-icon name="hand"></neanes-icon>
+            </button>
+            <label title="Brush size">
+              <neanes-icon name="circle" weight="fill" class="size"></neanes-icon>
+              <input id="brush-size" type="range" min="4" max="150" value="30" aria-label="Brush size" />
+            </label>
+            <button id="undo" type="button" class="icon" title="Undo (Ctrl+Z)" aria-label="Undo">
+              <neanes-icon name="arrow-counter-clockwise"></neanes-icon>
+            </button>
+            <button id="clear" type="button" class="icon" title="Clear the mask" aria-label="Clear">
+              <neanes-icon name="trash"></neanes-icon>
+            </button>
+            <span class="zoom" role="group" aria-label="Zoom">
+              <button id="zoom-out" type="button" class="icon" title="Zoom out (wheel)" aria-label="Zoom out">
+                <neanes-icon name="magnifying-glass-minus"></neanes-icon>
+              </button>
+              <button id="zoom-fit" type="button" title="Fit the width" aria-label="Fit the width">Fit</button>
+              <button id="zoom-in" type="button" class="icon" title="Zoom in (wheel)" aria-label="Zoom in">
+                <neanes-icon name="magnifying-glass-plus"></neanes-icon>
+              </button>
+            </span>
           </div>
+          <form id="result-options" hidden>
+            <label title="Use the labels of your corrections right away for signs that look like them, instead of only suggesting them. Filled-in labels are not remembered as corrections.">
+              <input type="checkbox" name="autofill" /> Autofill memory
+            </label>
+            <label title="Read the removed lyric text with Tesseract, which has to be installed separately">
+              <input type="checkbox" name="lyrics" /> Tesseract for lyrics
+            </label>
+            <label title="Show the baselines of the neumes and the lines of the text">
+              <input type="checkbox" name="lines" checked /> Show lines
+            </label>
+          </form>
         </div>
-        <div id="stage" aria-live="polite">
-          <p class="hint">Choose an image.</p>
+        <div id="stage-area">
+          <div id="stage" aria-live="polite">
+            <p class="hint">Choose an image.</p>
+          </div>
+          <aside id="item-panel" aria-label="Selected item" hidden>
+            <div class="item-header">
+              <strong id="item-title"></strong>
+              <button id="item-close" type="button" class="icon" title="Close (Esc)" aria-label="Close">
+                <neanes-icon name="x"></neanes-icon>
+              </button>
+            </div>
+            <p id="item-state"></p>
+            <p id="item-model"></p>
+            <span id="item-choice-label" class="item-label">Classified as</span>
+            <div class="item-choice">
+              <div id="item-choice" aria-labelledby="item-choice-label"></div>
+              <button id="item-sure" type="button" title="Accept what the model recognized, at 100% confidence, so that it is kept even below the minimum confidence or when it was removed. For a label filled in from memory: accept that label.">
+                <neanes-icon name="check"></neanes-icon> I'm sure
+              </button>
+            </div>
+          </aside>
         </div>
         <footer id="steps" hidden>
           <button id="previous" type="button">Previous</button>
